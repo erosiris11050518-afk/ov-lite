@@ -49,6 +49,7 @@ const GUIDE_TUTOR_MODE_KEY = "one-voice-lite.butterfly.tutor-mode.v1";
 const PARAMETER_HELP_EVENT = "onevoice-lite:parameter-help";
 const BUTTERFLY_NOTICE_EVENT = "onevoice-lite:butterfly-notice";
 const PLAYHEAD_EVENT = "onevoice-lite:playhead";
+const BUTTERFLY_IMAGE = `${import.meta.env.BASE_URL || "/"}butterfly-guide.png`;
 const MODULES: { key: ModuleKey; label: string; short: string }[] = [
   { key: "trim", label: "裁剪", short: "裁剪" },
   { key: "loop", label: "循环", short: "循环" },
@@ -326,7 +327,7 @@ function ButterflyGuide({
       >
         <span
           aria-hidden="true"
-          style={{ backgroundImage: "url('/butterfly-guide.png')" }}
+          style={{ backgroundImage: `url('${BUTTERFLY_IMAGE}')` }}
         />
       </button>
     </aside>
@@ -2385,7 +2386,7 @@ export default function MixerClient() {
           >
             <span
               aria-hidden="true"
-              style={{ backgroundImage: "url('/butterfly-guide.png')" }}
+              style={{ backgroundImage: `url('${BUTTERFLY_IMAGE}')` }}
             />
           </button>
           {showHomeButterflyHint && (
