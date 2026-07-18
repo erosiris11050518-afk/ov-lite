@@ -1,0 +1,8 @@
+ONE VOICE LITE third-party notices
+
+MP3 encoding uses the unmodified @breezystack/lamejs package (version 1.2.7),
+a JavaScript port of the LAME MP3 encoder.
+
+Project: https://github.com/shijinyu/lamejs
+LAME: https://lame.sourceforge.io/
+License: LGPL-3.0

@@ -1,0 +1,466 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { OfflineAudioContext as NodeOfflineAudioContext } from "node-web-audio-api";
+import {
+  createLiveMixerGraph,
+  createReverbEqResponseReader,
+  DEFAULT_SETTINGS,
+  getAudioEngineMetrics,
+  mergeSettings,
+  PROCESSING_CHAIN,
+  renderMix,
+  resetAudioEngineMetrics,
+  sliceBuffer,
+} from "../app/audio-engine.ts";
+import {
+  parsePresetDocument,
+  serializePresetDocument,
+} from "../app/presets.ts";
+import {
+  encodeMp3,
+  encodeWavPcm,
+  resampleAudioBuffer,
+} from "../app/export-codecs.ts";
+
+globalThis.OfflineAudioContext = NodeOfflineAudioContext;
+
+const SAMPLE_RATE = 12000;
+const cloneSettings = () => structuredClone(DEFAULT_SETTINGS);
+
+function makeMonoBuffer(seconds, sampleAt) {
+  const length = Math.max(1, Math.round(seconds * SAMPLE_RATE));
+  const context = new NodeOfflineAudioContext(1, length, SAMPLE_RATE);
+  const buffer = context.createBuffer(1, length, SAMPLE_RATE);
+  const data = buffer.getChannelData(0);
+  for (let index = 0; index < length; index++)
+    data[index] = sampleAt(index / SAMPLE_RATE, index);
+  return buffer;
+}
+
+function energy(data, from = 0, to = data.length) {
+  let total = 0;
+  for (let index = from; index < Math.min(to, data.length); index++)
+    total += data[index] ** 2;
+  return total;
+}
+
+function rms(data, from, to) {
+  return Math.sqrt(energy(data, from, to) / Math.max(1, to - from));
+}
+
+function bypassSettings() {
+  const settings = cloneSettings();
+  settings.eq.on = false;
+  settings.longReverb.type = "off";
+  settings.shortReverb.type = "off";
+  return settings;
+}
+
+async function renderHome() {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  return worker.fetch(
+    new Request("http://localhost/", { headers: { accept: "text/html" } }),
+    {
+      ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
+    },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+}
+
+test("home page exposes exactly import, preset and export in the reference three-card shell", async () => {
+  const response = await renderHome();
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /<title>ONE VOICE LITE · 人声极简混音<\/title>/);
+  assert.equal(
+    (html.match(/<(?:label|button)[^>]+class="[^"]*\bminimal-action\b/g) || [])
+      .length,
+    3,
+  );
+  assert.match(html, />导入音频</);
+  assert.match(html, />选择预设</);
+  assert.match(html, />导出混音</);
+  assert.match(html, /class="home-butterfly-settings"/);
+  assert.match(html, /butterfly-guide\.png/);
+  assert.doesNotMatch(
+    html,
+    /<h1>裁剪<\/h1>|<h1>EQ<\/h1>|处理器开关|教学|主题按钮/,
+  );
+});
+
+test("detailed UI keeps the mature mobile operation shell and butterfly guidance", async () => {
+  const [client, css] = await Promise.all([
+    readFile(new URL("../app/mixer-client.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+  for (const className of [
+    "module-screen",
+    "module-tabs",
+    "processor-preset-bar",
+    "eq-focus-editor",
+    "reverb-inline-editor",
+    "butterfly-guide",
+    "butterfly-popover",
+  ]) {
+    assert.match(client, new RegExp(className));
+    assert.match(css, new RegExp(`\\.${className}`));
+  }
+  assert.match(client, /aria-label="小蝶参数引导"/);
+  assert.match(client, /处理器参数教学/);
+  assert.match(client, /className="parameter-help-trigger"/);
+  assert.match(css, /html\[data-tutor="on"\] \.parameter-help-trigger/);
+  assert.doesNotMatch(client, /GUIDE_TRIAL_COUNT_KEY|showTutorPrompt/);
+  assert.doesNotMatch(client, /onPointerDownCapture=\{help\}/);
+  assert.equal((client.match(/requestParameterHelp\(/g) || []).length, 3);
+  assert.match(client, /裁剪与循环不提供教学/);
+  assert.match(client, /onClick=\{saveCurrentPresetAndGoHome\}/);
+  assert.match(client, /className="module-play"/);
+  assert.match(client, /className=\{`tab-node-switch/);
+  assert.match(client, /处理器可开关 · 实时试听/);
+  assert.doesNotMatch(client, /fixed-lite-chain|这条处理链已经固定好/);
+  assert.match(client, /RTA \{isPlaying \? "实时" : "待播放"\}/);
+  assert.match(client, /className="eq-graph-q"/);
+  assert.match(
+    client,
+    /<strong>Q \{settings\.eq\.peaks\[selected\]\.q\.toFixed\(1\)\}/,
+  );
+  assert.match(client, /label: "LC"/);
+  assert.match(client, /label: "LS"/);
+  assert.match(client, /label: "HS"/);
+  assert.match(client, /label: "HC"/);
+  assert.doesNotMatch(client, /label="低切频率 · Low Cut Frequency"/);
+  assert.doesNotMatch(
+    client,
+    /label=\{`Q 快速调节 · Peak \$\{eqBand \+ 1\}`\}/,
+  );
+  assert.match(client, /混响 EQ 可拖动频率响应图/);
+  assert.match(client, /className="eq-graph-q reverb-eq-quick"/);
+  assert.doesNotMatch(client, /进入\{title\}专注调节|reverb-focus-editor/);
+  assert.match(client, /useState<"eq" \| "parameters">\("eq"\)/);
+  assert.match(client, /className="reverb-inner-tabs"/);
+  assert.match(
+    client,
+    /className=\{page === "eq"[\s\S]*混响 EQ[\s\S]*className=\{page === "parameters"[\s\S]*混响参数/,
+  );
+  assert.match(
+    client,
+    /itemIndex === index \? \{ \.\.\.item, on: !item\.on \}/,
+  );
+  assert.match(client, /开 · 再点关闭/);
+  assert.match(client, /className="reverb-compact-row"/);
+  assert.match(client, /aria-label="选择混响类型"/);
+  assert.match(client, /aria-label="调节混响干湿比"/);
+  assert.doesNotMatch(
+    client,
+    /reverb-quick-identity|reverb-dry-wet|compact-types/,
+  );
+  assert.doesNotMatch(client, /发送量 · CH1 → BUS|返回推子 · BUS/);
+  assert.match(client, /className="export-profile lossless"/);
+  assert.match(client, /录音无损级/);
+  assert.match(client, /24-bit PCM · 保留原始采样率/);
+  assert.match(client, /className="export-profile social"/);
+  assert.match(client, /自媒体宣发够用/);
+  assert.match(client, /192 kbps · 44\.1 kHz · 文件更小/);
+  assert.match(
+    client,
+    /const MODULES[\s\S]*裁剪[\s\S]*循环[\s\S]*参数均衡器[\s\S]*长混响[\s\S]*短混响[\s\S]*导出混音/,
+  );
+  const modules = client.slice(
+    client.indexOf("const MODULES"),
+    client.indexOf("];", client.indexOf("const MODULES")) + 2,
+  );
+  assert.doesNotMatch(modules, /overview|预设与链路|short: "预设"/);
+  assert.doesNotMatch(
+    modules,
+    /\bGate\b|去齿音|压缩器|\bDelay\b|Limiter|录唱|耳返监听|伴奏/,
+  );
+});
+
+test("processing order is fixed from trim through dual reverb to export", () => {
+  assert.deepEqual(PROCESSING_CHAIN, [
+    "trim",
+    "loop",
+    "eq",
+    "longReverb",
+    "shortReverb",
+    "export",
+  ]);
+});
+
+test("processor switches preserve the required default dual-reverb types", () => {
+  assert.equal(DEFAULT_SETTINGS.longReverb.type, "hall");
+  assert.equal(DEFAULT_SETTINGS.shortReverb.type, "plate");
+});
+
+test("export profiles provide real 24-bit WAV and 192 kbps MP3 codecs", async () => {
+  const source = makeMonoBuffer(
+      0.08,
+      (time) => 0.1 * Math.sin(2 * Math.PI * 440 * time),
+    ),
+    wav = encodeWavPcm(source, 24),
+    wavBytes = new DataView(await wav.arrayBuffer());
+  assert.equal(wav.type, "audio/wav");
+  assert.equal(wavBytes.getUint16(34, true), 24);
+  assert.equal(wavBytes.getUint32(24, true), SAMPLE_RATE);
+  const delivery = await resampleAudioBuffer(source, 44_100),
+    mp3 = await encodeMp3(delivery, 192),
+    mp3Bytes = new Uint8Array(await mp3.arrayBuffer());
+  assert.equal(delivery.sampleRate, 44_100);
+  assert.equal(mp3.type, "audio/mpeg");
+  assert.ok(mp3Bytes.length > 100);
+  assert.equal(mp3Bytes[0], 0xff);
+  assert.equal(mp3Bytes[1] & 0xe0, 0xe0);
+});
+
+test("offline EQ audibly changes a tone at the selected peak frequency", async () => {
+  const tone = makeMonoBuffer(
+    0.3,
+    (time) => 0.08 * Math.sin(2 * Math.PI * 1000 * time),
+  );
+  const flat = bypassSettings();
+  flat.eq.on = true;
+  flat.eq.lowCutOn = false;
+  flat.eq.peaks.forEach((peak) => {
+    peak.on = false;
+  });
+  const boosted = structuredClone(flat);
+  boosted.eq.peaks[0] = { on: true, frequency: 1000, gain: 12, q: 2 };
+  const [dry, wet] = await Promise.all([
+    renderMix(tone, flat),
+    renderMix(tone, boosted),
+  ]);
+  const from = Math.round(0.08 * SAMPLE_RATE),
+    to = tone.length;
+  assert.ok(
+    rms(wet.getChannelData(0), from, to) >
+      rms(dry.getChannelData(0), from, to) * 2.5,
+  );
+});
+
+test("long and short reverbs each create a real tail after the source ends", async () => {
+  const impulse = makeMonoBuffer(0.04, (_time, index) =>
+    index === 0 ? 0.8 : 0,
+  );
+  const makeReverbCase = (slot) => {
+    const settings = bypassSettings();
+    const reverb = settings[slot];
+    reverb.type = slot === "longReverb" ? "hall" : "plate";
+    reverb.mix = 100;
+    reverb.preDelayMs = 0;
+    reverb.decay = 0.35;
+    reverb.size = 1;
+    reverb.lowShelfDb = 0;
+    reverb.highShelfDb = 0;
+    return settings;
+  };
+  const [long, short] = await Promise.all([
+    renderMix(impulse, makeReverbCase("longReverb")),
+    renderMix(impulse, makeReverbCase("shortReverb")),
+  ]);
+  assert.ok(energy(long.getChannelData(0), impulse.length) > 1e-7);
+  assert.ok(energy(short.getChannelData(0), impulse.length) > 1e-7);
+});
+
+test("reverb EQ response and rendered tail both react to the full wet-EQ settings", async () => {
+  const impulse = makeMonoBuffer(0.04, (_time, index) =>
+    index === 0 ? 0.8 : 0,
+  );
+  const open = bypassSettings();
+  open.longReverb.type = "hall";
+  open.longReverb.mix = 100;
+  open.longReverb.preDelayMs = 0;
+  open.longReverb.decay = 0.35;
+  open.longReverb.size = 1;
+  open.longReverb.eqOn = false;
+  const shaped = structuredClone(open);
+  shaped.longReverb.eqOn = true;
+  shaped.longReverb.lowCutOn = true;
+  shaped.longReverb.lowCutHz = 700;
+  shaped.longReverb.highCutOn = true;
+  shaped.longReverb.highCutHz = 1600;
+  shaped.longReverb.lowShelfOn = true;
+  shaped.longReverb.lowShelfDb = -36;
+  shaped.longReverb.highShelfOn = true;
+  shaped.longReverb.highShelfDb = -36;
+  shaped.longReverb.peaks[0] = { on: true, frequency: 1100, gain: 12, q: 2 };
+  const response = createReverbEqResponseReader(shaped.longReverb);
+  assert.ok(response(1100) > response(200));
+  const [wide, filtered] = await Promise.all([
+    renderMix(impulse, open),
+    renderMix(impulse, shaped),
+  ]);
+  assert.ok(
+    Math.abs(
+      energy(wide.getChannelData(0), impulse.length) -
+        energy(filtered.getChannelData(0), impulse.length),
+    ) > 1e-6,
+  );
+});
+
+test("legacy send and return presets migrate into one dry-wet value", () => {
+  const legacy = structuredClone(DEFAULT_SETTINGS);
+  delete legacy.longReverb.mix;
+  legacy.longReverb.send = 40;
+  legacy.longReverb.returnDb = -6.0206;
+  const migrated = mergeSettings(legacy);
+  assert.ok(Math.abs(migrated.longReverb.mix - 20) < 0.01);
+  assert.equal("send" in migrated.longReverb, false);
+  assert.equal("returnDb" in migrated.longReverb, false);
+});
+
+test("preset JSON round-trip preserves every EQ and dual-reverb parameter", () => {
+  const preset = {
+    id: "custom",
+    name: "测试人声",
+    settings: cloneSettings(),
+    createdAt: 42,
+  };
+  preset.settings.eq.peaks[2].gain = 7.5;
+  preset.settings.longReverb.decay = 2.35;
+  preset.settings.shortReverb.highShelfDb = -18;
+  const json = serializePresetDocument(preset);
+  const [restored] = parsePresetDocument(json, 1000);
+  assert.equal(restored.name, preset.name);
+  assert.deepEqual(restored.settings, preset.settings);
+  assert.throws(
+    () => parsePresetDocument(json.replace('"version": 1', '"version": 99')),
+    /PRESET_VERSION_UNSUPPORTED/,
+  );
+});
+
+test("trim slicing and offline range rendering use the exact requested sample range", async () => {
+  const input = makeMonoBuffer(1, (_time, index) => index / SAMPLE_RATE);
+  const context = new NodeOfflineAudioContext(1, input.length, SAMPLE_RATE);
+  const sliced = sliceBuffer(context, input, 0.2, 0.7);
+  assert.equal(
+    sliced.length,
+    Math.ceil(0.7 * SAMPLE_RATE) - Math.floor(0.2 * SAMPLE_RATE),
+  );
+  assert.equal(
+    sliced.getChannelData(0)[0],
+    input.getChannelData(0)[Math.floor(0.2 * SAMPLE_RATE)],
+  );
+  const rendered = await renderMix(input, bypassSettings(), {
+    start: 0.2,
+    end: 0.7,
+  });
+  assert.equal(rendered.length, Math.ceil(0.5 * SAMPLE_RATE));
+});
+
+test("100 EQ changes reuse one live graph without IR or offline work", () => {
+  const settings = bypassSettings();
+  settings.eq.on = true;
+  const context = new NodeOfflineAudioContext(2, SAMPLE_RATE, SAMPLE_RATE);
+  resetAudioEngineMetrics();
+  const graph = createLiveMixerGraph(context, context.destination, settings);
+  assert.equal(graph.analyser.fftSize, 4096);
+  const started = performance.now();
+  for (let index = 0; index < 100; index++) {
+    settings.eq.peaks[0].gain = (index % 25) - 12;
+    graph.apply(settings);
+  }
+  const elapsed = performance.now() - started;
+  assert.deepEqual(getAudioEngineMetrics(), {
+    graphBuilds: 1,
+    impulseBuilds: 0,
+    offlineRenders: 0,
+  });
+  assert.ok(elapsed < 200, `100 live EQ updates took ${elapsed.toFixed(1)} ms`);
+  graph.disconnect();
+});
+
+test("reverb IR refresh is cached and isolated per bus", () => {
+  const settings = cloneSettings();
+  settings.shortReverb.type = "off";
+  const context = new NodeOfflineAudioContext(2, SAMPLE_RATE, SAMPLE_RATE);
+  resetAudioEngineMetrics();
+  const graph = createLiveMixerGraph(context, context.destination, settings);
+  assert.deepEqual(getAudioEngineMetrics(), {
+    graphBuilds: 1,
+    impulseBuilds: 1,
+    offlineRenders: 0,
+  });
+
+  settings.eq.peaks[0].gain = 6;
+  settings.longReverb.mix = 18;
+  graph.apply(settings);
+  assert.equal(
+    getAudioEngineMetrics().impulseBuilds,
+    1,
+    "EQ、Dry/Wet 不应重算 IR",
+  );
+
+  settings.longReverb.decay = 1.8;
+  graph.refreshImpulse("long", settings.longReverb);
+  graph.refreshImpulse("long", settings.longReverb);
+  graph.refreshImpulse("short", settings.shortReverb);
+  assert.equal(
+    getAudioEngineMetrics().impulseBuilds,
+    2,
+    "长混响只生成一次新 IR，关闭的短混响不生成",
+  );
+  graph.disconnect();
+});
+
+test("parameter effects never rebuild Source or start offline rendering", async () => {
+  const client = await readFile(
+    new URL("../app/mixer-client.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.equal((client.match(/renderMix\(/g) || []).length, 1);
+  assert.equal((client.match(/createBufferSource\(/g) || []).length, 1);
+  assert.match(client, /graphRef\.current\?\.apply\(settings\)/);
+  assert.match(
+    client,
+    /graph\.refreshImpulse\("long", settingsRef\.current\.longReverb\)/,
+  );
+  assert.match(
+    client,
+    /graph\.refreshImpulse\("short", settingsRef\.current\.shortReverb\)/,
+  );
+  assert.equal((client.match(/\n\s*220,/g) || []).length, 2);
+  assert.doesNotMatch(client, /OfflineAudioContext/);
+});
+
+test("loop boundaries update the active Source without restarting playback", async () => {
+  const client = await readFile(
+    new URL("../app/mixer-client.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    client,
+    /source\.loop = validLoop;[\s\S]*source\.loopStart = transport\.loopStart;[\s\S]*source\.loopEnd = transport\.loopEnd;/,
+  );
+  const [loopEffect = ""] =
+    client.match(
+      /useEffect\(\(\) => \{\s*const source = sourceRef\.current;[\s\S]*?\}, \[loopEnabled, loopEnd, loopStart\]\);/,
+    ) || [];
+  assert.match(loopEffect, /source\.loop = loopEnabled/);
+  assert.match(
+    loopEffect,
+    /source\.loopStart = loopStart;\s*source\.loopEnd = loopEnd/,
+  );
+  assert.doesNotMatch(
+    loopEffect,
+    /stopPlayback|startPlayback|createBufferSource/,
+  );
+});
+
+test("playhead animation avoids full React renders and pause resumes from its live position", async () => {
+  const client = await readFile(
+    new URL("../app/mixer-client.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(client, /dispatchEvent\(new CustomEvent\(PLAYHEAD_EVENT/);
+  assert.doesNotMatch(
+    client,
+    /playheadRef\.current = next; setPlayhead\(next\)/,
+  );
+  assert.match(
+    client,
+    /startPlayback\([\s\S]*playheadRef\.current >= \(trimEnabled \? trimEnd : duration\)[\s\S]*\? trimStart[\s\S]*: 0[\s\S]*: playheadRef\.current,[\s\S]*\)/,
+  );
+});
