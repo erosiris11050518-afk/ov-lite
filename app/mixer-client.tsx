@@ -24,8 +24,10 @@ import {
 } from "./audio-engine";
 import { getParameterTip, type ParameterTip } from "./parameter-guidance";
 import {
+  normalizeStoredPreset,
   parsePresetDocument,
   type Preset,
+  type PresetScope,
   serializePresetDocument,
 } from "./presets";
 import { encodeMp3, encodeWavPcm, resampleAudioBuffer } from "./export-codecs";
@@ -44,9 +46,10 @@ type ExportProfile = "lossless" | "social";
 const PRESET_KEY = "one-voice-lite.presets.v1";
 const THEME_KEY = "one-voice-lite.theme.v1";
 const GUIDE_TUTOR_MODE_KEY = "one-voice-lite.butterfly.tutor-mode.v1";
-const GUIDE_POSITION_KEY = "one-voice-lite.butterfly.position.v2";
 const PARAMETER_HELP_EVENT = "onevoice-lite:parameter-help";
+const BUTTERFLY_NOTICE_EVENT = "onevoice-lite:butterfly-notice";
 const PLAYHEAD_EVENT = "onevoice-lite:playhead";
+const BUTTERFLY_IMAGE = `${import.meta.env.BASE_URL || "/"}butterfly-guide.png`;
 const MODULES: { key: ModuleKey; label: string; short: string }[] = [
   { key: "trim", label: "裁剪", short: "裁剪" },
   { key: "loop", label: "循环", short: "循环" },
@@ -61,6 +64,10 @@ const formatTime = (seconds: number, precise = false) =>
 const requestParameterHelp = (label: string, module = "") =>
   window.dispatchEvent(
     new CustomEvent(PARAMETER_HELP_EVENT, { detail: { label, module } }),
+  );
+const requestButterflyNotice = (message: string) =>
+  window.dispatchEvent(
+    new CustomEvent(BUTTERFLY_NOTICE_EVENT, { detail: { message } }),
   );
 
 function download(blob: Blob, name: string) {
@@ -145,42 +152,20 @@ function AdvancedRange({
 
 function ButterflyGuide({
   module,
-  theme,
-  changeTheme,
   onOpenOverview,
 }: {
   module: ModuleKey;
-  theme: Theme;
-  changeTheme: (theme: Theme) => void;
   onOpenOverview: () => void;
 }) {
-  const guideRef = useRef<HTMLElement | null>(null),
-    dragRef = useRef<{
-      pointerId: number;
-      startX: number;
-      startY: number;
-      originX: number;
-      originY: number;
-    } | null>(null),
-    didDragRef = useRef(false);
+  const guideRef = useRef<HTMLElement | null>(null);
   const [open, setOpen] = useState(false),
     [tip, setTip] = useState<ParameterTip | null>(null),
+    [notice, setNotice] = useState(""),
     [tutorMode, setTutorMode] = useState(
       () =>
         typeof window !== "undefined" &&
         localStorage.getItem(GUIDE_TUTOR_MODE_KEY) === "on",
     ),
-    [position, setPosition] = useState(() => {
-      if (typeof window === "undefined") return { x: 0, y: 0 };
-      try {
-        const stored = JSON.parse(
-          localStorage.getItem(GUIDE_POSITION_KEY) || "null",
-        );
-        if (stored && Number.isFinite(stored.x) && Number.isFinite(stored.y))
-          return stored;
-      } catch {}
-      return { x: 0, y: 0 };
-    }),
     [popoverBelow, setPopoverBelow] = useState(false),
     [popoverAlignLeft, setPopoverAlignLeft] = useState(false);
   const placePopover = useCallback(() => {
@@ -213,40 +198,23 @@ function ButterflyGuide({
     window.addEventListener(PARAMETER_HELP_EVENT, listener);
     return () => window.removeEventListener(PARAMETER_HELP_EVENT, listener);
   }, [module, placePopover, tutorMode]);
+  useEffect(() => {
+    const listener = (event: Event) => {
+      const message = (event as CustomEvent<{ message?: string }>).detail?.message;
+      if (!message) return;
+      setTip(null);
+      setNotice(message);
+      setOpen(true);
+      requestAnimationFrame(placePopover);
+    };
+    window.addEventListener(BUTTERFLY_NOTICE_EVENT, listener);
+    return () => window.removeEventListener(BUTTERFLY_NOTICE_EVENT, listener);
+  }, [placePopover]);
   const chooseTutorMode = (enabled: boolean) => {
     localStorage.setItem(GUIDE_TUTOR_MODE_KEY, enabled ? "on" : "off");
     setTutorMode(enabled);
     setTip(null);
-  };
-  const startDrag = (event: PointerEvent<HTMLButtonElement>) => {
-    dragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: position.x,
-      originY: position.y,
-    };
-    didDragRef.current = false;
-    event.currentTarget.setPointerCapture(event.pointerId);
-  };
-  const moveDrag = (event: PointerEvent<HTMLButtonElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX,
-      dy = event.clientY - drag.startY;
-    if (Math.hypot(dx, dy) > 4) didDragRef.current = true;
-    const parent = guideRef.current?.parentElement?.getBoundingClientRect();
-    if (!parent) return;
-    const next = {
-      x: clamp(drag.originX + dx, -parent.width + 70, parent.width - 70),
-      y: clamp(drag.originY + dy, -55, parent.height - 135),
-    };
-    setPosition(next);
-  };
-  const finishDrag = (event: PointerEvent<HTMLButtonElement>) => {
-    if (dragRef.current?.pointerId !== event.pointerId) return;
-    dragRef.current = null;
-    localStorage.setItem(GUIDE_POSITION_KEY, JSON.stringify(position));
+    setNotice("");
   };
   const intro =
     module === "eq"
@@ -271,7 +239,6 @@ function ButterflyGuide({
     <aside
       ref={guideRef}
       className={`butterfly-guide prefer-blank-space ${popoverBelow ? "popover-below" : ""} ${popoverAlignLeft ? "popover-align-left" : ""}`}
-      style={{ transform: `translate3d(${position.x}px, ${position.y}px, 0)` }}
       aria-label="小蝶参数引导"
     >
       {open && (
@@ -286,7 +253,12 @@ function ButterflyGuide({
               ×
             </button>
           </header>
-          {tip ? (
+          {notice ? (
+            <div className="butterfly-notice">
+              <strong>小蝶提醒</strong>
+              <span>{notice}</span>
+            </div>
+          ) : tip ? (
             <div className="butterfly-tip">
               <strong>
                 {tip.title}：{tip.summary}
@@ -340,48 +312,22 @@ function ButterflyGuide({
             <strong>到顶部快速跳转，并随时打开或关闭</strong>
             <i aria-hidden="true">→</i>
           </button>
-          <div className="butterfly-theme">
-            <span>界面主题</span>
-            <div>
-              <button
-                type="button"
-                className={theme === "dark" ? "active" : ""}
-                onClick={() => changeTheme("dark")}
-              >
-                黑色
-              </button>
-              <button
-                type="button"
-                className={theme === "light" ? "active" : ""}
-                onClick={() => changeTheme("light")}
-              >
-                白色
-              </button>
-            </div>
-          </div>
         </div>
       )}
       <button
         className="butterfly-orb"
         type="button"
-        onPointerDown={startDrag}
-        onPointerMove={moveDrag}
-        onPointerUp={finishDrag}
-        onPointerCancel={finishDrag}
         onClick={() => {
-          if (didDragRef.current) {
-            didDragRef.current = false;
-            return;
-          }
           setTip(null);
+          setNotice("");
           setOpen((value) => !value);
           requestAnimationFrame(placePopover);
         }}
-        aria-label={open ? "收起小蝶，也可拖动移动" : "打开小蝶，也可拖动移动"}
+        aria-label={open ? "收起小蝶" : "打开小蝶"}
       >
         <span
           aria-hidden="true"
-          style={{ backgroundImage: "url('/butterfly-guide.png')" }}
+          style={{ backgroundImage: `url('${BUTTERFLY_IMAGE}')` }}
         />
       </button>
     </aside>
@@ -932,7 +878,8 @@ function RtaCanvas({
   analyser: AnalyserNode | null;
   isPlaying: boolean;
 }) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null),
+    dataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   useEffect(() => {
     let raf = 0;
     const draw = () => {
@@ -949,7 +896,9 @@ function RtaCanvas({
       if (!c) return;
       c.clearRect(0, 0, width, height);
       if (analyser) {
-        const data = new Uint8Array(analyser.frequencyBinCount),
+        if (!dataRef.current || dataRef.current.length !== analyser.frequencyBinCount)
+          dataRef.current = new Uint8Array(analyser.frequencyBinCount);
+        const data = dataRef.current,
           left = 38,
           right = 16,
           top = 18,
@@ -992,7 +941,7 @@ function RtaCanvas({
     return () => cancelAnimationFrame(raf);
   }, [analyser, isPlaying]);
   return (
-    <canvas ref={canvasRef} className="eq-rta-canvas" aria-hidden="true" />
+    <canvas ref={canvasRef} className="eq-rta-canvas" aria-label="实时频谱 RTA" />
   );
 }
 
@@ -1005,6 +954,7 @@ function EqDisplay({
   onQ,
   analyser,
   isPlaying,
+  qVisible,
   className = "module-visual interactive",
 }: {
   settings: MixerSettings;
@@ -1015,6 +965,7 @@ function EqDisplay({
   onQ: (value: number) => void;
   analyser: AnalyserNode | null;
   isPlaying: boolean;
+  qVisible: boolean;
   className?: string;
 }) {
   return (
@@ -1027,7 +978,7 @@ function EqDisplay({
         onPeak={onPeak}
         onFilter={onFilter}
       />
-      <div className="eq-graph-q">
+      {qVisible && <div className="eq-graph-q">
         <span>Peak {selected + 1}</span>
         <strong>Q {settings.eq.peaks[selected].q.toFixed(1)}</strong>
         <button
@@ -1047,7 +998,7 @@ function EqDisplay({
           onChange={(event) => onQ(Number(event.target.value))}
           aria-label={`Peak ${selected + 1} Q 值`}
         />
-      </div>
+      </div>}
       <span className={`eq-rta-badge ${isPlaying ? "active" : ""}`}>
         RTA {isPlaying ? "实时" : "待播放"}
       </span>
@@ -1144,8 +1095,7 @@ function ReverbEqGraph({
       line = css.getPropertyValue("--line"),
       text = css.getPropertyValue("--text"),
       muted = css.getPropertyValue("--muted");
-    c.fillStyle = soft;
-    c.fillRect(0, 0, width, height);
+    c.clearRect(0, 0, width, height);
     c.strokeStyle = line;
     c.lineWidth = ratio;
     c.font = `${8 * ratio}px Arial`;
@@ -1274,7 +1224,7 @@ function ReverbEqGraph({
   return (
     <canvas
       ref={canvasRef}
-      className="module-visual focus-edit reverb-eq-canvas"
+      className="reverb-eq-canvas"
       onPointerDown={pointer}
       onPointerMove={(event) => {
         if (dragRef.current !== null) pointer(event);
@@ -1294,13 +1244,18 @@ function ReverbEditor({
   module,
   value,
   onChange,
+  analyser,
+  isPlaying,
 }: {
   module: "longReverb" | "shortReverb";
   value: ReverbSettings;
   onChange: (value: ReverbSettings) => void;
+  analyser: AnalyserNode | null;
+  isPlaying: boolean;
 }) {
   const [page, setPage] = useState<"eq" | "parameters">("eq"),
-    [eqBand, setEqBand] = useState<ReverbEqBand>(0);
+    [eqBand, setEqBand] = useState<ReverbEqBand>(0),
+    [peakSelected, setPeakSelected] = useState(false);
   const set = <K extends keyof ReverbSettings>(
     key: K,
     next: ReverbSettings[K],
@@ -1426,6 +1381,21 @@ function ReverbEditor({
                 DRY {100 - value.mix}% · WET {value.mix}%
               </small>
             </label>
+            <label className="reverb-compact-control reverb-gain-control">
+              <span>
+                补偿增益 <strong>{value.gainDb >= 0 ? "+" : ""}{value.gainDb.toFixed(1)} dB</strong>
+              </span>
+              <input
+                type="range"
+                min="-12"
+                max="12"
+                step="0.5"
+                value={value.gainDb}
+                onChange={(event) => set("gainDb", Number(event.target.value))}
+                aria-label="调节混响补偿增益"
+              />
+              <small>混响变大后补回整体响度</small>
+            </label>
           </div>
           <div className="reverb-space-grid">
             <AdvancedRange
@@ -1500,6 +1470,7 @@ function ReverbEditor({
                 className={`${enabled ? "enabled" : ""} ${band === "lowCut" ? "low-cut" : band === "highCut" ? "high-cut" : band === "lowShelf" ? "low-shelf" : "high-shelf"}`}
                 onClick={() => {
                   setEqBand(band);
+                  setPeakSelected(false);
                   set(`${band}On`, !enabled);
                 }}
               >
@@ -1526,6 +1497,7 @@ function ReverbEditor({
                 className={`peak-${index + 1} ${peak.on ? "enabled" : "available"} ${eqBand === index ? "selected" : ""}`}
                 onClick={() => {
                   setEqBand(index as 0 | 1);
+                  setPeakSelected(true);
                   onChange({
                     ...value,
                     peaks: value.peaks.map((item, itemIndex) =>
@@ -1552,13 +1524,17 @@ function ReverbEditor({
             </span>
           </div>
           <div className="reverb-inline-eq-graph">
+            <RtaCanvas analyser={analyser} isPlaying={isPlaying} />
             <ReverbEqGraph
               value={value}
               selected={eqBand}
-              onSelect={setEqBand}
+              onSelect={(band) => {
+                setEqBand(band);
+                setPeakSelected(typeof band === "number");
+              }}
               onChange={onChange}
             />
-            <div className="eq-graph-q reverb-eq-quick">
+            {(typeof eqBand !== "number" || peakSelected) && <div className="eq-graph-q reverb-eq-quick">
               <span>{quick.title}</span>
               <strong>
                 {quick.prefix} {quick.value.toFixed(quick.step < 1 ? 1 : 0)}
@@ -1586,7 +1562,10 @@ function ReverbEditor({
                 onChange={(event) => updateQuick(Number(event.target.value))}
                 aria-label={`${quick.title} ${quick.prefix} 快速调节`}
               />
-            </div>
+            </div>}
+            <span className={`eq-rta-badge ${analyser ? "active" : ""}`}>
+              WET RTA {analyser ? `已开启 · ${isPlaying ? "实时" : "待播放"}` : "等待音频"}
+            </span>
           </div>
         </section>
       )}
@@ -1605,6 +1584,16 @@ export default function MixerClient() {
   const [settings, setSettings] = useState<MixerSettings>(DEFAULT_SETTINGS),
     [presets, setPresets] = useState<Preset[]>([]),
     [selectedPreset, setSelectedPreset] = useState("default"),
+    [selectedModulePresets, setSelectedModulePresets] = useState<
+      Record<"eq" | "longReverb" | "shortReverb", string>
+    >({ eq: "default", longReverb: "default", shortReverb: "default" }),
+    [homePanel, setHomePanel] = useState<"preset" | "export" | null>(null),
+    [homeInteracted, setHomeInteracted] = useState(false),
+    [showHomeButterflyHint, setShowHomeButterflyHint] = useState(false),
+    [homeButterflyNotice, setHomeButterflyNotice] = useState(""),
+    [askSaveAfterExport, setAskSaveAfterExport] = useState(false),
+    [pendingPresetScope, setPendingPresetScope] = useState<PresetScope | null>(null),
+    [presetNameDraft, setPresetNameDraft] = useState(""),
     [advancedOpen, setAdvancedOpen] = useState(false),
     [module, setModuleState] = useState<ModuleKey>("trim"),
     [moduleHistory, setModuleHistory] = useState<ModuleKey[]>([]),
@@ -1612,8 +1601,13 @@ export default function MixerClient() {
     [exporting, setExporting] = useState(false),
     [isPlaying, setIsPlaying] = useState(false),
     [analyser, setAnalyser] = useState<AnalyserNode | null>(null),
+    [reverbAnalysers, setReverbAnalysers] = useState<{
+      long: AnalyserNode;
+      short: AnalyserNode;
+    } | null>(null),
     [eqFocusOpen, setEqFocusOpen] = useState(false),
-    [eqBand, setEqBand] = useState(0);
+    [eqBand, setEqBand] = useState(0),
+    [eqPeakSelected, setEqPeakSelected] = useState(false);
   const [trimEnabled, setTrimEnabled] = useState(true),
     [trimStart, setTrimStart] = useState(0),
     [trimEnd, setTrimEnd] = useState(0),
@@ -1648,6 +1642,37 @@ export default function MixerClient() {
       loopEnabled,
     });
   const duration = original?.duration || 0;
+  const activePresetScope: PresetScope =
+    module === "eq" || module === "longReverb" || module === "shortReverb"
+      ? module
+      : "overall";
+  const activePresetId =
+    activePresetScope === "overall"
+      ? selectedPreset
+      : selectedModulePresets[activePresetScope];
+  const scopedPresets = useMemo(
+    () => presets.filter((preset) => preset.scope === activePresetScope),
+    [activePresetScope, presets],
+  );
+  const activePresetLabel =
+    activePresetScope === "overall"
+      ? "整套"
+      : activePresetScope === "eq"
+        ? "EQ"
+        : activePresetScope === "longReverb"
+          ? "长混响"
+          : "短混响";
+  const homePresets = useMemo(
+    () =>
+      presets.filter(
+        (preset, index, list) =>
+          preset.scope === "overall" &&
+          list.findIndex(
+            (item) => item.scope === "overall" && item.name === preset.name,
+          ) === index,
+      ),
+    [presets],
+  );
   useEffect(() => {
     originalRef.current = original;
     settingsRef.current = settings;
@@ -1679,13 +1704,28 @@ export default function MixerClient() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
-        setPresets(JSON.parse(localStorage.getItem(PRESET_KEY) || "[]"));
+        const stored = JSON.parse(localStorage.getItem(PRESET_KEY) || "[]"),
+          normalized = Array.isArray(stored)
+            ? stored
+                .map((item, index) => normalizeStoredPreset(item, index))
+                .filter((item): item is Preset => Boolean(item))
+            : [];
+        setPresets(normalized);
+        localStorage.setItem(PRESET_KEY, JSON.stringify(normalized));
       } catch {
         setPresets([]);
       }
     }, 0);
     return () => clearTimeout(timer);
   }, []);
+  useEffect(() => {
+    if (advancedOpen || homeInteracted) return;
+    const timer = window.setTimeout(() => {
+      setHomeButterflyNotice("可以点击我进入喔");
+      setShowHomeButterflyHint(true);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [advancedOpen, homeInteracted]);
   useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => setToast(""), 1800);
@@ -1735,6 +1775,7 @@ export default function MixerClient() {
         createLiveMixerGraph(context, context.destination, settingsRef.current);
       graphRef.current = graph;
       setAnalyser(graph.analyser);
+      setReverbAnalysers(graph.reverbAnalysers);
       graph.apply(settingsRef.current);
       const source = context.createBufferSource();
       source.buffer = buffer;
@@ -1792,7 +1833,16 @@ export default function MixerClient() {
       };
       rafRef.current = requestAnimationFrame(frame);
       source.onended = () => {
-        if (sourceRef.current === source && !source.loop) stopPlayback();
+        if (sourceRef.current !== source || source.loop) return;
+        const live = transportRef.current,
+          liveEnd = live.trimEnabled
+            ? live.trimEnd
+            : originalRef.current?.duration || live.trimEnd;
+        playheadRef.current = liveEnd;
+        window.dispatchEvent(
+          new CustomEvent(PLAYHEAD_EVENT, { detail: liveEnd }),
+        );
+        stopPlayback();
       };
     },
     [stopPlayback],
@@ -1865,6 +1915,13 @@ export default function MixerClient() {
         contextRef.current || new AudioContext({ latencyHint: "interactive" });
       contextRef.current = context;
       const decoded = await context.decodeAudioData(await next.arrayBuffer());
+      const graph =
+        graphRef.current ||
+        createLiveMixerGraph(context, context.destination, settingsRef.current);
+      graphRef.current = graph;
+      setAnalyser(graph.analyser);
+      setReverbAnalysers(graph.reverbAnalysers);
+      graph.apply(settingsRef.current);
       setFile(next);
       setOriginal(decoded);
       originalRef.current = decoded;
@@ -1884,28 +1941,77 @@ export default function MixerClient() {
     setPresets(next);
     localStorage.setItem(PRESET_KEY, JSON.stringify(next));
   };
-  const applyPreset = (id: string) => {
-    const preset = presets.find((item) => item.id === id),
-      next =
-        id === "default"
-          ? mergeSettings(DEFAULT_SETTINGS)
-          : mergeSettings(preset?.settings);
-    setSelectedPreset(id);
+  const setSelectedPresetForScope = (scope: PresetScope, id: string) => {
+    if (scope === "overall") setSelectedPreset(id);
+    else
+      setSelectedModulePresets((current) => ({
+        ...current,
+        [scope]: id,
+      }));
+  };
+  const settingsForScope = (
+    scope: PresetScope,
+    source: MixerSettings,
+    current = settingsRef.current,
+  ): MixerSettings => {
+    const merged = mergeSettings(source);
+    if (scope === "eq") return { ...current, eq: merged.eq };
+    if (scope === "longReverb")
+      return { ...current, longReverb: merged.longReverb };
+    if (scope === "shortReverb")
+      return { ...current, shortReverb: merged.shortReverb };
+    return merged;
+  };
+  const applyPreset = (id: string, scope: PresetScope = activePresetScope) => {
+    const preset = presets.find(
+        (item) => item.id === id && item.scope === scope,
+      ),
+      source = id === "default" ? DEFAULT_SETTINGS : preset?.settings;
+    if (!source) return setToast("这个预设已经不存在了");
+    const next = settingsForScope(scope, source);
+    setSelectedPresetForScope(scope, id);
     setSettings(next);
     settingsRef.current = next;
     setToast(
-      id === "default" ? "已恢复默认参数" : `已调用预设“${preset?.name}”`,
+      id === "default"
+        ? `已恢复${scope === "overall" ? "整套" : activePresetLabel}默认参数`
+        : `已调用预设“${preset?.name}”`,
     );
   };
-  const savePreset = () => {
-    const name = window
-      .prompt("保存整套预设", `人声整套 ${presets.length + 1}`)
-      ?.trim();
-    if (!name) return;
-    const existing = presets.find((item) => item.name === name),
+  const showPresetStorageNotice = () => {
+    const message = "网页版建议导出预设，再次打开可能会消失喔";
+    if (advancedOpen) requestButterflyNotice(message);
+    else {
+      setHomeButterflyNotice(message);
+      setShowHomeButterflyHint(true);
+    }
+  };
+  const presetScopeLabel = (scope: PresetScope) =>
+    scope === "overall"
+      ? "整套"
+      : scope === "eq"
+        ? "EQ"
+        : scope === "longReverb"
+          ? "长混响"
+          : "短混响";
+  const openPresetSave = (scope: PresetScope = activePresetScope) => {
+    const label = presetScopeLabel(scope),
+      number = presets.filter((item) => item.scope === scope).length + 1;
+    setPresetNameDraft(`${label}预设 ${number}`);
+    setPendingPresetScope(scope);
+  };
+  const savePreset = (scope: PresetScope, draft: string) => {
+    const label =
+        presetScopeLabel(scope),
+      name = draft.trim();
+    if (!name) return false;
+    const existing = presets.find(
+        (item) => item.scope === scope && item.name === name,
+      ),
       preset: Preset = {
         id: existing?.id || `preset-${Date.now()}`,
         name,
+        scope,
         settings,
         createdAt: Date.now(),
       },
@@ -1913,13 +2019,16 @@ export default function MixerClient() {
         ? presets.map((item) => (item.id === existing.id ? preset : item))
         : [preset, ...presets];
     persistPresets(next);
-    setSelectedPreset(preset.id);
-    setToast("整套预设已保存");
+    setSelectedPresetForScope(scope, preset.id);
+    setToast(`${label}预设已保存`);
+    showPresetStorageNotice();
+    return true;
   };
   const saveCurrentPresetAndGoHome = () => {
     const preset: Preset = {
         id: "auto-current",
         name: "自动保存 · 当前参数",
+        scope: "overall",
         settings,
         createdAt: Date.now(),
       },
@@ -1931,9 +2040,12 @@ export default function MixerClient() {
     setToast("当前参数已自动保存");
   };
   const exportPreset = () => {
-    const preset = presets.find((item) => item.id === selectedPreset) || {
+    const preset = presets.find(
+      (item) => item.id === activePresetId && item.scope === activePresetScope,
+    ) || {
       id: "default",
-      name: "默认参数",
+      name: `${activePresetLabel}默认参数`,
+      scope: activePresetScope,
       settings,
       createdAt: Date.now(),
     };
@@ -1957,10 +2069,22 @@ export default function MixerClient() {
       } catch {}
     if (!imported.length) return setToast("没找到可用的预设，小蝶也翻了个空");
     persistPresets([...imported, ...presets]);
-    setSelectedPreset(imported[0].id);
-    setSettings(imported[0].settings);
-    settingsRef.current = imported[0].settings;
+    const first = imported[0],
+      next = settingsForScope(first.scope, first.settings);
+    setSelectedPresetForScope(first.scope, first.id);
+    setSettings(next);
+    settingsRef.current = next;
     setToast(`小蝶已收好 ${imported.length} 个预设`);
+  };
+  const deletePreset = (id: string, scope: PresetScope) => {
+    if (id === "default") return;
+    const preset = presets.find(
+      (item) => item.id === id && item.scope === scope,
+    );
+    if (!preset) return;
+    persistPresets(presets.filter((item) => item.id !== id));
+    setSelectedPresetForScope(scope, "default");
+    setToast(`已删除预设“${preset.name}”`);
   };
   const exportMix = async (profile: ExportProfile = "lossless") => {
     if (!original || exporting) return;
@@ -1980,6 +2104,7 @@ export default function MixerClient() {
         download(encodeWavPcm(rendered, 24), `${baseName}.wav`);
         setToast("WAV 24-bit 已生成");
       }
+      setAskSaveAfterExport(true);
     } catch {
       setToast("导出失败，请重试");
     } finally {
@@ -2150,6 +2275,7 @@ export default function MixerClient() {
             className={`peak-${index + 1} ${peak.on ? "enabled" : "available"} ${eqBand === index ? "selected" : ""}`}
             onClick={() => {
               setEqBand(index);
+              setEqPeakSelected(true);
               if (!peak.on) updatePeak(index, peak.frequency, peak.gain);
             }}
           >
@@ -2224,10 +2350,34 @@ export default function MixerClient() {
     <main className="app-shell minimal-home">
       {!advancedOpen && (
         <>
+          <div className="home-theme-switch" aria-label="首页黑白主题切换">
+            <button
+              type="button"
+              className={theme === "dark" ? "active" : ""}
+              onClick={() => {
+                setTheme("dark");
+                setHomeInteracted(true);
+              }}
+            >
+              黑
+            </button>
+            <button
+              type="button"
+              className={theme === "light" ? "active" : ""}
+              onClick={() => {
+                setTheme("light");
+                setHomeInteracted(true);
+              }}
+            >
+              白
+            </button>
+          </div>
           <button
             type="button"
             className="home-butterfly-settings"
             onClick={() => {
+              setHomeInteracted(true);
+              setShowHomeButterflyHint(false);
               setAdvancedOpen(true);
               setModuleState("trim");
               setModuleHistory([]);
@@ -2236,10 +2386,22 @@ export default function MixerClient() {
           >
             <span
               aria-hidden="true"
-              style={{ backgroundImage: "url('/butterfly-guide.png')" }}
+              style={{ backgroundImage: `url('${BUTTERFLY_IMAGE}')` }}
             />
           </button>
-          <div className="minimal-action-stack" aria-label="ONE VOICE 一键处理">
+          {showHomeButterflyHint && (
+            <div className="home-butterfly-hint" role="status">
+              {homeButterflyNotice || "可以点击我进入喔"}
+            </div>
+          )}
+          <div
+            className="minimal-action-stack"
+            aria-label="ONE VOICE 一键处理"
+            onPointerDown={() => {
+              setHomeInteracted(true);
+              setShowHomeButterflyHint(false);
+            }}
+          >
             <label
               className={`minimal-action import-action ${file ? "ready" : ""}`}
             >
@@ -2251,29 +2413,107 @@ export default function MixerClient() {
               <strong>导入音频</strong>
               {file && <small>{file.name}</small>}
             </label>
-            <label className="minimal-action home-preset-action">
-              <strong>选择预设</strong>
-              <select
-                value={selectedPreset}
-                onChange={(event) => applyPreset(event.target.value)}
-                aria-label="首页直接选择整套预设"
+            <section className={`minimal-action home-disclosure home-preset-action ${homePanel === "preset" ? "expanded" : ""}`}>
+              <button
+                type="button"
+                className="home-disclosure-trigger"
+                aria-expanded={homePanel === "preset"}
+                onClick={() =>
+                  setHomePanel((current) =>
+                    current === "preset" ? null : "preset",
+                  )
+                }
               >
-                <option value="default">默认参数</option>
-                {presets.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              className="minimal-action export-action"
-              type="button"
-              onClick={() => void exportMix("lossless")}
-              disabled={!original || exporting}
-            >
-              <strong>{exporting ? "正在导出…" : "导出混音"}</strong>
-            </button>
+                <strong>选择整套预设</strong>
+              </button>
+              {homePanel === "preset" && (
+                <div className="home-disclosure-content home-preset-options" aria-label="首页直接选择整套预设">
+                  <button
+                    type="button"
+                    className={selectedPreset === "default" ? "active" : ""}
+                    onClick={() => {
+                      applyPreset("default", "overall");
+                      setHomePanel(null);
+                    }}
+                  >
+                    <b>默认</b>
+                    <span>
+                      <strong>默认整套参数</strong>
+                      <small>EQ＋长混响＋短混响</small>
+                    </span>
+                    <i>→</i>
+                  </button>
+                  {homePresets.map((preset) => (
+                    <div
+                      key={preset.id}
+                      className={`home-preset-row ${selectedPreset === preset.id ? "active" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="home-preset-apply"
+                        onClick={() => {
+                          applyPreset(preset.id, "overall");
+                          setHomePanel(null);
+                        }}
+                      >
+                        <b>预设</b>
+                        <span>
+                          <strong>{preset.name}</strong>
+                          <small>整套处理链</small>
+                        </span>
+                        <i>→</i>
+                      </button>
+                      <button
+                        type="button"
+                        className="home-preset-delete"
+                        onClick={() => deletePreset(preset.id, "overall")}
+                        aria-label={`删除整套预设${preset.name}`}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+            <section className={`minimal-action export-action home-export-action home-disclosure ${homePanel === "export" ? "expanded" : ""}`}>
+              <button
+                type="button"
+                className="home-disclosure-trigger"
+                aria-expanded={homePanel === "export"}
+                onClick={() =>
+                  setHomePanel((current) =>
+                    current === "export" ? null : "export",
+                  )
+                }
+              >
+                <strong>导出混音</strong>
+              </button>
+              {homePanel === "export" && (
+                <div className="home-disclosure-content home-export-options" aria-label="首页直接选择导出音质">
+                  <button
+                    type="button"
+                    className="lossless"
+                    onClick={() => void exportMix("lossless")}
+                    disabled={!original || exporting}
+                  >
+                    <b>WAV</b>
+                    <span><strong>{exporting ? "正在导出…" : "24-bit 无损"}</strong><small>保留原始采样率</small></span>
+                    <i>→</i>
+                  </button>
+                  <button
+                    type="button"
+                    className="social"
+                    onClick={() => void exportMix("social")}
+                    disabled={!original || exporting}
+                  >
+                    <b>MP3</b>
+                    <span><strong>{exporting ? "正在导出…" : "192 kbps"}</strong><small>自媒体发布</small></span>
+                    <i>→</i>
+                  </button>
+                </div>
+              )}
+            </section>
           </div>
         </>
       )}
@@ -2350,21 +2590,27 @@ export default function MixerClient() {
           </nav>
           <div className="processor-preset-bar">
             <select
-              value={selectedPreset}
-              onChange={(event) => applyPreset(event.target.value)}
-              aria-label="整套预设选择"
+              value={activePresetId}
+              onChange={(event) =>
+                applyPreset(event.target.value, activePresetScope)
+              }
+              aria-label={`${activePresetLabel}预设选择`}
             >
-              <option value="default">当前 / 默认参数</option>
-              {presets.map((preset) => (
+              <option value="default">{activePresetLabel} / 默认参数</option>
+              {scopedPresets.map((preset) => (
                 <option key={preset.id} value={preset.id}>
                   {preset.name}
                 </option>
               ))}
             </select>
-            <button type="button" onClick={savePreset}>
+            <button
+              type="button"
+              onClick={() => openPresetSave(activePresetScope)}
+              aria-label={`保存${activePresetLabel}预设`}
+            >
               保存
             </button>
-            <label>
+            <label aria-label={`导入${activePresetLabel}预设`}>
               <input
                 type="file"
                 accept=".json,application/json"
@@ -2373,18 +2619,14 @@ export default function MixerClient() {
               />
               导入
             </label>
-            <button type="button" onClick={exportPreset}>
+            <button type="button" onClick={exportPreset} aria-label={`导出${activePresetLabel}预设`}>
               导出
             </button>
             <button
               type="button"
-              onClick={() => {
-                if (selectedPreset === "default") return;
-                persistPresets(
-                  presets.filter((item) => item.id !== selectedPreset),
-                );
-                setSelectedPreset("default");
-              }}
+              disabled={activePresetId === "default"}
+              onClick={() => deletePreset(activePresetId, activePresetScope)}
+              aria-label={`删除${activePresetLabel}预设`}
             >
               删除
             </button>
@@ -2503,12 +2745,16 @@ export default function MixerClient() {
                   <EqDisplay
                     settings={settings}
                     selected={eqBand}
-                    onSelect={setEqBand}
+                    onSelect={(index) => {
+                      setEqBand(index);
+                      setEqPeakSelected(true);
+                    }}
                     onPeak={updatePeak}
                     onFilter={updateEqFilterNode}
                     onQ={updateSelectedQ}
                     analyser={analyser}
                     isPlaying={isPlaying}
+                    qVisible={eqPeakSelected}
                   />
                   <button
                     type="button"
@@ -2533,6 +2779,8 @@ export default function MixerClient() {
                 <ReverbEditor
                   module="longReverb"
                   value={settings.longReverb}
+                  analyser={reverbAnalysers?.long || null}
+                  isPlaying={isPlaying}
                   onChange={(value) =>
                     setSettings((current) => ({
                       ...current,
@@ -2554,6 +2802,8 @@ export default function MixerClient() {
                 <ReverbEditor
                   module="shortReverb"
                   value={settings.shortReverb}
+                  analyser={reverbAnalysers?.short || null}
+                  isPlaying={isPlaying}
                   onChange={(value) =>
                     setSettings((current) => ({
                       ...current,
@@ -2669,12 +2919,16 @@ export default function MixerClient() {
                 <EqDisplay
                   settings={settings}
                   selected={eqBand}
-                  onSelect={setEqBand}
+                  onSelect={(index) => {
+                    setEqBand(index);
+                    setEqPeakSelected(true);
+                  }}
                   onPeak={updatePeak}
                   onFilter={updateEqFilterNode}
                   onQ={updateSelectedQ}
                   analyser={analyser}
                   isPlaying={isPlaying}
+                  qVisible={eqPeakSelected}
                   className="module-visual focus-edit"
                 />
               </div>
@@ -2689,11 +2943,61 @@ export default function MixerClient() {
           )}
           <ButterflyGuide
             module={module}
-            theme={theme}
-            changeTheme={setTheme}
             onOpenOverview={() => setModule("trim")}
           />
         </section>
+      )}
+      {askSaveAfterExport && (
+        <div className="save-preset-prompt" role="dialog" aria-modal="true" aria-label="导出后保存整套预设">
+          <div>
+            <strong>混音已经导出</strong>
+            <span>是否保存现在这一整套预设？</span>
+            <div>
+              <button type="button" onClick={() => setAskSaveAfterExport(false)}>
+                暂不保存
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  setAskSaveAfterExport(false);
+                  openPresetSave("overall");
+                }}
+              >
+                保存整套预设
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {pendingPresetScope && (
+        <div className="preset-name-prompt" role="dialog" aria-modal="true" aria-label={`保存${presetScopeLabel(pendingPresetScope)}预设`}>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (savePreset(pendingPresetScope, presetNameDraft))
+                setPendingPresetScope(null);
+            }}
+          >
+            <strong>保存{presetScopeLabel(pendingPresetScope)}预设</strong>
+            <span>给这组参数起一个容易记住的名字</span>
+            <input
+              autoFocus
+              value={presetNameDraft}
+              onChange={(event) => setPresetNameDraft(event.target.value)}
+              aria-label="预设名称"
+              maxLength={40}
+            />
+            <div>
+              <button type="button" onClick={() => setPendingPresetScope(null)}>
+                取消
+              </button>
+              <button type="submit" className="primary" disabled={!presetNameDraft.trim()}>
+                保存
+              </button>
+            </div>
+          </form>
+        </div>
       )}
       {toast && (
         <div className="toast" role="alert">

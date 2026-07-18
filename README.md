@@ -17,6 +17,18 @@ npm install
 npm run dev
 ```
 
+## GitHub Pages
+
+`main` 分支更新后会自动构建独立静态版：
+
+https://erosiris11050518-afk.github.io/ov-lite/
+
+本地验证静态构建：
+
+```bash
+npm run build:pages
+```
+
 ## 验证
 
 ```bash
