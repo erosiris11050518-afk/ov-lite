@@ -14,6 +14,8 @@ import {
   sliceBuffer,
 } from "../app/audio-engine.ts";
 import {
+  inferPresetScope,
+  normalizeStoredPreset,
   parsePresetDocument,
   serializePresetDocument,
 } from "../app/presets.ts";
@@ -76,13 +78,16 @@ test("home page exposes exactly import, preset and export in the reference three
   const html = await response.text();
   assert.match(html, /<title>ONE VOICE LITE · 人声极简混音<\/title>/);
   assert.equal(
-    (html.match(/<(?:label|button)[^>]+class="[^"]*\bminimal-action\b/g) || [])
+    (html.match(/<[a-z]+[^>]+class="[^"]*\bminimal-action(?!-)\b/g) || [])
       .length,
     3,
   );
   assert.match(html, />导入音频</);
-  assert.match(html, />选择预设</);
+  assert.match(html, />选择整套预设</);
   assert.match(html, />导出混音</);
+  assert.match(html, /aria-label="首页黑白主题切换"/);
+  assert.doesNotMatch(html, /aria-label="首页导出音质"/);
+  assert.doesNotMatch(html, /WAV · 24-bit 无损|MP3 · 192 kbps/);
   assert.match(html, /class="home-butterfly-settings"/);
   assert.match(html, /butterfly-guide\.png/);
   assert.doesNotMatch(
@@ -109,10 +114,32 @@ test("detailed UI keeps the mature mobile operation shell and butterfly guidance
     assert.match(css, new RegExp(`\\.${className}`));
   }
   assert.match(client, /aria-label="小蝶参数引导"/);
+  assert.doesNotMatch(client, /className="butterfly-theme"/);
+  assert.match(client, /className="home-theme-switch"/);
+  assert.match(client, /homePanel === "preset" &&/);
+  assert.match(client, /homePanel === "export" &&/);
+  assert.match(client, /aria-label="首页直接选择导出音质"/);
+  assert.match(client, /onClick=\{\(\) => void exportMix\("lossless"\)\}/);
+  assert.match(client, /onClick=\{\(\) => void exportMix\("social"\)\}/);
+  assert.match(client, /24-bit 无损/);
+  assert.match(client, /192 kbps/);
+  const homeSource = client.slice(
+    client.indexOf("!advancedOpen &&"),
+    client.indexOf("{advancedOpen &&"),
+  );
+  assert.doesNotMatch(homeSource, /<select/);
   assert.match(client, /处理器参数教学/);
   assert.match(client, /className="parameter-help-trigger"/);
   assert.match(css, /html\[data-tutor="on"\] \.parameter-help-trigger/);
   assert.doesNotMatch(client, /GUIDE_TRIAL_COUNT_KEY|showTutorPrompt/);
+  assert.match(client, /可以点击我进入喔/);
+  assert.match(client, /}, 3000\);/);
+  assert.match(client, /网页版建议导出预设，再次打开可能会消失喔/);
+  assert.match(client, /是否保存现在这一整套预设？/);
+  assert.match(client, /className="home-preset-delete"/);
+  assert.match(client, /preset\.scope === "overall"/);
+  assert.match(client, /presets\.filter\(\(preset\) => preset\.scope === activePresetScope\)/);
+  assert.doesNotMatch(client, /window\.prompt|\.prompt\(/);
   assert.doesNotMatch(client, /onPointerDownCapture=\{help\}/);
   assert.equal((client.match(/requestParameterHelp\(/g) || []).length, 3);
   assert.match(client, /裁剪与循环不提供教学/);
@@ -137,6 +164,8 @@ test("detailed UI keeps the mature mobile operation shell and butterfly guidance
     /label=\{`Q 快速调节 · Peak \$\{eqBand \+ 1\}`\}/,
   );
   assert.match(client, /混响 EQ 可拖动频率响应图/);
+  assert.match(client, /className="reverb-eq-canvas"/);
+  assert.doesNotMatch(client, /className="module-visual focus-edit reverb-eq-canvas"/);
   assert.match(client, /className="eq-graph-q reverb-eq-quick"/);
   assert.doesNotMatch(client, /进入\{title\}专注调节|reverb-focus-editor/);
   assert.match(client, /useState<"eq" \| "parameters">\("eq"\)/);
@@ -153,6 +182,10 @@ test("detailed UI keeps the mature mobile operation shell and butterfly guidance
   assert.match(client, /className="reverb-compact-row"/);
   assert.match(client, /aria-label="选择混响类型"/);
   assert.match(client, /aria-label="调节混响干湿比"/);
+  assert.match(client, /aria-label="调节混响补偿增益"/);
+  assert.match(client, /WET RTA \{analyser \? `已开启 · \$\{isPlaying \? "实时" : "待播放"\}` : "等待音频"\}/);
+  assert.match(client, /reverbAnalysers\?\.long/);
+  assert.match(client, /reverbAnalysers\?\.short/);
   assert.doesNotMatch(
     client,
     /reverb-quick-identity|reverb-dry-wet|compact-types/,
@@ -193,6 +226,8 @@ test("processing order is fixed from trim through dual reverb to export", () => 
 test("processor switches preserve the required default dual-reverb types", () => {
   assert.equal(DEFAULT_SETTINGS.longReverb.type, "hall");
   assert.equal(DEFAULT_SETTINGS.shortReverb.type, "plate");
+  assert.equal(DEFAULT_SETTINGS.longReverb.gainDb, 0);
+  assert.equal(DEFAULT_SETTINGS.shortReverb.gainDb, 0);
 });
 
 test("export profiles provide real 24-bit WAV and 192 kbps MP3 codecs", async () => {
@@ -300,6 +335,27 @@ test("reverb EQ response and rendered tail both react to the full wet-EQ setting
   );
 });
 
+test("reverb compensation gain changes realtime and offline stage level", async () => {
+  const tone = makeMonoBuffer(
+    0.12,
+    (time) => 0.05 * Math.sin(2 * Math.PI * 440 * time),
+  );
+  const base = bypassSettings();
+  base.longReverb.type = "hall";
+  base.longReverb.mix = 0;
+  base.longReverb.gainDb = 0;
+  const boosted = structuredClone(base);
+  boosted.longReverb.gainDb = 6;
+  const [plain, louder] = await Promise.all([
+    renderMix(tone, base),
+    renderMix(tone, boosted),
+  ]);
+  assert.ok(
+    rms(louder.getChannelData(0), 0, tone.length) >
+      rms(plain.getChannelData(0), 0, tone.length) * 1.9,
+  );
+});
+
 test("legacy send and return presets migrate into one dry-wet value", () => {
   const legacy = structuredClone(DEFAULT_SETTINGS);
   delete legacy.longReverb.mix;
@@ -315,6 +371,7 @@ test("preset JSON round-trip preserves every EQ and dual-reverb parameter", () =
   const preset = {
     id: "custom",
     name: "测试人声",
+    scope: "overall",
     settings: cloneSettings(),
     createdAt: 42,
   };
@@ -324,10 +381,25 @@ test("preset JSON round-trip preserves every EQ and dual-reverb parameter", () =
   const json = serializePresetDocument(preset);
   const [restored] = parsePresetDocument(json, 1000);
   assert.equal(restored.name, preset.name);
+  assert.equal(restored.scope, "overall");
   assert.deepEqual(restored.settings, preset.settings);
   assert.throws(
     () => parsePresetDocument(json.replace('"version": 1', '"version": 99')),
     /PRESET_VERSION_UNSUPPORTED/,
+  );
+});
+
+test("legacy and imported presets migrate into the correct overall or processor scope", () => {
+  assert.equal(inferPresetScope({ name: "混响", settings: cloneSettings() }), "longReverb");
+  assert.equal(inferPresetScope({ name: "人声整套", settings: cloneSettings() }), "overall");
+  assert.equal(
+    normalizeStoredPreset({
+      id: "eq-only",
+      name: "我的 EQ",
+      settings: { eq: cloneSettings().eq },
+      createdAt: 1,
+    })?.scope,
+    "eq",
   );
 });
 
@@ -357,6 +429,8 @@ test("100 EQ changes reuse one live graph without IR or offline work", () => {
   resetAudioEngineMetrics();
   const graph = createLiveMixerGraph(context, context.destination, settings);
   assert.equal(graph.analyser.fftSize, 4096);
+  assert.equal(graph.reverbAnalysers.long.fftSize, 4096);
+  assert.equal(graph.reverbAnalysers.short.fftSize, 4096);
   const started = performance.now();
   for (let index = 0; index < 100; index++) {
     settings.eq.peaks[0].gain = (index % 25) - 12;
@@ -463,4 +537,27 @@ test("playhead animation avoids full React renders and pause resumes from its li
     client,
     /startPlayback\([\s\S]*playheadRef\.current >= \(trimEnabled \? trimEnd : duration\)[\s\S]*\? trimStart[\s\S]*: 0[\s\S]*: playheadRef\.current,[\s\S]*\)/,
   );
+  assert.match(
+    client,
+    /source\.onended = \(\) => \{[\s\S]*playheadRef\.current = liveEnd;[\s\S]*stopPlayback\(\);/,
+  );
+});
+
+test("RTA is prepared on import and Q quick controls wait for a Peak selection", async () => {
+  const client = await readFile(
+    new URL("../app/mixer-client.tsx", import.meta.url),
+    "utf8",
+  );
+  const importSection = client.slice(
+    client.indexOf("const importAudio"),
+    client.indexOf("const persistPresets"),
+  );
+  assert.match(
+    importSection,
+    /createLiveMixerGraph\(context, context\.destination, settingsRef\.current\)/,
+  );
+  assert.match(importSection, /setReverbAnalysers\(graph\.reverbAnalysers\)/);
+  assert.match(client, /qVisible && <div className="eq-graph-q">/);
+  assert.match(client, /typeof eqBand !== "number" \|\| peakSelected/);
+  assert.match(client, /WET RTA[\s\S]*已开启/);
 });

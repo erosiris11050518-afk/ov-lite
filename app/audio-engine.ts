@@ -9,6 +9,7 @@ export type EqPeak = {
 export type ReverbSettings = {
   type: ReverbType;
   mix: number;
+  gainDb: number;
   preDelayMs: number;
   decay: number;
   size: number;
@@ -97,6 +98,7 @@ export const DEFAULT_SETTINGS: MixerSettings = {
   longReverb: {
     type: "hall",
     mix: 10,
+    gainDb: 0,
     preDelayMs: 69,
     decay: 1.3,
     size: 1,
@@ -120,6 +122,7 @@ export const DEFAULT_SETTINGS: MixerSettings = {
   shortReverb: {
     type: "plate",
     mix: 10,
+    gainDb: 0,
     preDelayMs: 24,
     decay: 0.72,
     size: 0.85,
@@ -164,6 +167,7 @@ export function mergeSettings(raw?: Partial<MixerSettings>): MixerSettings {
         0,
         100,
       ),
+      gainDb: clamp(current.gainDb ?? fallback.gainDb, -12, 12),
       peaks: fallback.peaks.map((peak, index) => ({
         ...peak,
         ...(current.peaks?.[index] || {}),
@@ -249,6 +253,7 @@ type ReverbNodes = {
   peaks: BiquadFilterNode[];
   highShelf: BiquadFilterNode;
   output: GainNode;
+  analyser: AnalyserNode;
   impulseKey: string;
 };
 
@@ -256,6 +261,10 @@ export type LiveMixerGraph = {
   input: GainNode;
   output: GainNode;
   analyser: AnalyserNode;
+  reverbAnalysers: {
+    long: AnalyserNode;
+    short: AnalyserNode;
+  };
   apply: (settings: MixerSettings) => void;
   refreshImpulse: (bus: "long" | "short", reverb: ReverbSettings) => void;
   disconnect: () => void;
@@ -295,7 +304,12 @@ export function createLiveMixerGraph(
       highCut = context.createBiquadFilter(),
       returnLow = context.createBiquadFilter(),
       returnHigh = context.createBiquadFilter(),
-      stageOutput = context.createGain();
+      stageOutput = context.createGain(),
+      analyser = context.createAnalyser();
+    analyser.fftSize = 4096;
+    analyser.smoothingTimeConstant = 0.76;
+    analyser.minDecibels = -120;
+    analyser.maxDecibels = 12;
     lowCut.type = "highpass";
     highCut.type = "lowpass";
     returnLow.type = "lowshelf";
@@ -320,7 +334,7 @@ export function createLiveMixerGraph(
       wetCursor.connect(node);
       wetCursor = node;
     }
-    wetCursor.connect(stageOutput);
+    wetCursor.connect(analyser).connect(stageOutput);
     return {
       dry,
       wet,
@@ -332,6 +346,7 @@ export function createLiveMixerGraph(
       peaks: returnPeaks,
       highShelf: returnHigh,
       output: stageOutput,
+      analyser,
       impulseKey: "",
     };
   };
@@ -357,6 +372,12 @@ export function createLiveMixerGraph(
     set(nodes.dry.gain, Math.cos((ratio * Math.PI) / 2));
     set(nodes.wet.gain, Math.sin((ratio * Math.PI) / 2));
     set(nodes.preDelay.delayTime, clamp(reverb.preDelayMs, 0, 300) / 1000);
+    set(
+      nodes.output.gain,
+      reverb.type === "off"
+        ? 1
+        : dbToGain(clamp(reverb.gainDb, -12, 12)),
+    );
     const enabled = reverb.eqOn,
       nyquist = context.sampleRate * 0.49;
     set(
@@ -432,6 +453,7 @@ export function createLiveMixerGraph(
     input,
     output,
     analyser,
+    reverbAnalysers: { long: long.analyser, short: short.analyser },
     apply,
     refreshImpulse,
     disconnect: () => {
@@ -439,6 +461,8 @@ export function createLiveMixerGraph(
         input.disconnect();
         output.disconnect();
         analyser.disconnect();
+        long.analyser.disconnect();
+        short.analyser.disconnect();
       } catch {}
     },
   };
