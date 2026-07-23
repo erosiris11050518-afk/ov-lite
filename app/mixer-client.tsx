@@ -59,6 +59,36 @@ const MODULES: { key: ModuleKey; label: string; short: string }[] = [
   { key: "export", label: "导出混音", short: "导出" },
 ];
 
+type SafariAudioWindow = Window &
+  typeof globalThis & {
+    webkitAudioContext?: typeof AudioContext;
+  };
+
+const createBrowserAudioContext = () => {
+  const AudioContextConstructor =
+    window.AudioContext ||
+    (window as SafariAudioWindow).webkitAudioContext;
+  if (!AudioContextConstructor)
+    throw new Error("This browser does not support Web Audio");
+  try {
+    return new AudioContextConstructor({ latencyHint: "interactive" });
+  } catch {
+    return new AudioContextConstructor();
+  }
+};
+
+const isInterruptedAudioContext = (context: AudioContext) =>
+  (context.state as string) === "interrupted";
+
+const primeAudioOutput = (context: AudioContext) => {
+  const oscillator = context.createOscillator(),
+    silent = context.createGain();
+  silent.gain.value = 0;
+  oscillator.connect(silent).connect(context.destination);
+  oscillator.start();
+  oscillator.stop(context.currentTime + 0.001);
+};
+
 const formatTime = (seconds: number, precise = false) =>
   `${Math.floor(Math.max(0, seconds) / 60)}:${(Math.max(0, seconds) % 60).toFixed(precise ? 2 : 1).padStart(precise ? 5 : 4, "0")}`;
 const requestParameterHelp = (label: string, module = "") =>
@@ -1620,6 +1650,7 @@ export default function MixerClient() {
   const contextRef = useRef<AudioContext | null>(null),
     sourceRef = useRef<AudioBufferSourceNode | null>(null),
     graphRef = useRef<LiveMixerGraph | null>(null),
+    contextNeedsUserActivationRef = useRef(false),
     moduleBodyRef = useRef<HTMLDivElement | null>(null),
     rafRef = useRef(0),
     startedAtRef = useRef(0),
@@ -1766,10 +1797,30 @@ export default function MixerClient() {
         rangeEnd = transport.trimEnabled ? transport.trimEnd : buffer.duration;
       if (rangeEnd <= rangeStart) return;
       stopPlayback();
-      const context =
-        contextRef.current || new AudioContext({ latencyHint: "interactive" });
+      let context = contextRef.current;
+      if (
+        !context ||
+        contextNeedsUserActivationRef.current ||
+        context.state === "closed" ||
+        isInterruptedAudioContext(context)
+      ) {
+        graphRef.current?.disconnect();
+        graphRef.current = null;
+        setAnalyser(null);
+        setReverbAnalysers(null);
+        if (context && context.state !== "closed") void context.close();
+        context = createBrowserAudioContext();
+      }
       contextRef.current = context;
-      await context.resume();
+      contextNeedsUserActivationRef.current = false;
+      const resume = context.resume();
+      primeAudioOutput(context);
+      await resume;
+      if (isInterruptedAudioContext(context)) await context.resume();
+      if (context.state !== "running") {
+        setToast("苹果系统暂停了音频，请再点一次播放");
+        return;
+      }
       const graph =
         graphRef.current ||
         createLiveMixerGraph(context, context.destination, settingsRef.current);
@@ -1912,7 +1963,7 @@ export default function MixerClient() {
     stopPlayback();
     try {
       const context =
-        contextRef.current || new AudioContext({ latencyHint: "interactive" });
+        contextRef.current || createBrowserAudioContext();
       contextRef.current = context;
       const decoded = await context.decodeAudioData(await next.arrayBuffer());
       const graph =
@@ -1932,6 +1983,7 @@ export default function MixerClient() {
       setLoopEnd(Math.min(decoded.duration, 4));
       setPlayhead(0);
       playheadRef.current = 0;
+      contextNeedsUserActivationRef.current = true;
       setToast("音频已载入");
     } catch {
       setToast("音频无法解析，请转换为 WAV");

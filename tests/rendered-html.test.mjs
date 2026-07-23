@@ -556,8 +556,36 @@ test("RTA is prepared on import and Q quick controls wait for a Peak selection",
     importSection,
     /createLiveMixerGraph\(context, context\.destination, settingsRef\.current\)/,
   );
+  assert.match(
+    importSection,
+    /contextNeedsUserActivationRef\.current = true/,
+  );
   assert.match(importSection, /setReverbAnalysers\(graph\.reverbAnalysers\)/);
   assert.match(client, /qVisible && <div className="eq-graph-q">/);
   assert.match(client, /typeof eqBand !== "number" \|\| peakSelected/);
   assert.match(client, /WET RTA[\s\S]*已开启/);
+});
+
+test("iOS playback rebuilds the context created after the file picker", async () => {
+  const client = await readFile(
+    new URL("../app/mixer-client.tsx", import.meta.url),
+    "utf8",
+  );
+  const playbackSection = client.slice(
+    client.indexOf("const startPlayback"),
+    client.indexOf("const togglePlayback"),
+  );
+  assert.match(
+    playbackSection,
+    /contextNeedsUserActivationRef\.current \|\|[\s\S]*isInterruptedAudioContext\(context\)/,
+  );
+  assert.match(playbackSection, /context = createBrowserAudioContext\(\)/);
+  assert.match(
+    playbackSection,
+    /const resume = context\.resume\(\);[\s\S]*primeAudioOutput\(context\);[\s\S]*await resume/,
+  );
+  assert.match(
+    playbackSection,
+    /if \(isInterruptedAudioContext\(context\)\) await context\.resume\(\)/,
+  );
 });
