@@ -579,6 +579,10 @@ test("iOS playback rebuilds the context created after the file picker", async ()
     playbackSection,
     /contextNeedsUserActivationRef\.current \|\|[\s\S]*isInterruptedAudioContext\(context\)/,
   );
+  assert.match(
+    playbackSection,
+    /requestMediaPlaybackChannel\(\);[\s\S]*stopPlayback\(\)/,
+  );
   assert.match(playbackSection, /context = createBrowserAudioContext\(\)/);
   assert.match(
     playbackSection,

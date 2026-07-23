@@ -64,6 +64,20 @@ type SafariAudioWindow = Window &
     webkitAudioContext?: typeof AudioContext;
   };
 
+type SafariAudioNavigator = Navigator & {
+  audioSession?: {
+    type: string;
+  };
+};
+
+const requestMediaPlaybackChannel = () => {
+  const audioSession = (navigator as SafariAudioNavigator).audioSession;
+  if (!audioSession) return;
+  try {
+    audioSession.type = "playback";
+  } catch {}
+};
+
 const createBrowserAudioContext = () => {
   const AudioContextConstructor =
     window.AudioContext ||
@@ -1796,6 +1810,7 @@ export default function MixerClient() {
       const rangeStart = transport.trimEnabled ? transport.trimStart : 0,
         rangeEnd = transport.trimEnabled ? transport.trimEnd : buffer.duration;
       if (rangeEnd <= rangeStart) return;
+      requestMediaPlaybackChannel();
       stopPlayback();
       let context = contextRef.current;
       if (
