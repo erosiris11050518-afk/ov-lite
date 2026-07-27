@@ -149,6 +149,25 @@ export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));
 export const dbToGain = (db: number) => 10 ** (db / 20);
 
+export const MASTER_CEILING_DB = -1;
+export const MASTER_CEILING_GAIN = dbToGain(MASTER_CEILING_DB);
+const MASTER_PROTECTION_MAKEUP_DB = -0.57;
+
+const createMasterCeilingCurve = () => {
+  const curve = new Float32Array(65_537);
+  for (let index = 0; index < curve.length; index++) {
+    const sample = (index / (curve.length - 1)) * 2 - 1;
+    curve[index] = clamp(
+      sample,
+      -MASTER_CEILING_GAIN,
+      MASTER_CEILING_GAIN,
+    );
+  }
+  return curve;
+};
+
+const MASTER_CEILING_CURVE = createMasterCeilingCurve();
+
 export function mergeSettings(raw?: Partial<MixerSettings>): MixerSettings {
   const eq = raw?.eq;
   const normalizeReverb = (
@@ -352,13 +371,30 @@ export function createLiveMixerGraph(
   };
   const long = makeReverb(cursor, initial.longReverb.peaks.length),
     short = makeReverb(long.output, initial.shortReverb.peaks.length),
+    masterProtection = context.createDynamicsCompressor(),
+    masterMakeup = context.createGain(),
+    masterCeiling = context.createWaveShaper(),
     output = context.createGain(),
     analyser = context.createAnalyser();
+  masterProtection.threshold.value = MASTER_CEILING_DB;
+  masterProtection.knee.value = 0;
+  masterProtection.ratio.value = 20;
+  masterProtection.attack.value = 0;
+  masterProtection.release.value = 0.08;
+  masterMakeup.gain.value = dbToGain(MASTER_PROTECTION_MAKEUP_DB);
+  masterCeiling.curve = MASTER_CEILING_CURVE;
+  masterCeiling.oversample = "none";
   analyser.fftSize = 4096;
   analyser.smoothingTimeConstant = 0.76;
   analyser.minDecibels = -120;
   analyser.maxDecibels = 12;
-  short.output.connect(output).connect(analyser).connect(destination);
+  short.output
+    .connect(masterProtection)
+    .connect(masterMakeup)
+    .connect(masterCeiling)
+    .connect(output)
+    .connect(analyser)
+    .connect(destination);
   const isRealtime =
     typeof AudioContext !== "undefined" && context instanceof AudioContext;
   const set = (parameter: AudioParam, value: number) => {
@@ -463,6 +499,9 @@ export function createLiveMixerGraph(
         analyser.disconnect();
         long.analyser.disconnect();
         short.analyser.disconnect();
+        masterProtection.disconnect();
+        masterMakeup.disconnect();
+        masterCeiling.disconnect();
       } catch {}
     },
   };

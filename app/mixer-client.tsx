@@ -30,7 +30,7 @@ import {
   type PresetScope,
   serializePresetDocument,
 } from "./presets";
-import { encodeMp3, encodeWavPcm, resampleAudioBuffer } from "./export-codecs";
+import { encodeMp3, encodeWavPcm } from "./export-codecs";
 
 type Theme = "light" | "dark";
 type ModuleKey =
@@ -2164,8 +2164,7 @@ export default function MixerClient() {
       });
       const baseName = `${file?.name.replace(/\.[^.]+$/, "") || "人声"}-ONE-VOICE-LITE`;
       if (profile === "social") {
-        const delivery = await resampleAudioBuffer(rendered, 44_100);
-        download(await encodeMp3(delivery, 192), `${baseName}.mp3`);
+        download(await encodeMp3(rendered, 192), `${baseName}.mp3`);
         setToast("MP3 192 kbps 已生成");
       } else {
         download(encodeWavPcm(rendered, 24), `${baseName}.wav`);
@@ -2941,7 +2940,7 @@ export default function MixerClient() {
                     <b>MP3</b>
                     <span>
                       <strong>自媒体宣发够用</strong>
-                      <small>192 kbps · 44.1 kHz · 文件更小</small>
+                      <small>192 kbps · 保留监听采样率 · 文件更小</small>
                     </span>
                     <i>→</i>
                   </button>
