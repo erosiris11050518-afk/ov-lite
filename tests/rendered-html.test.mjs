@@ -7,6 +7,7 @@ import {
   createReverbEqResponseReader,
   DEFAULT_SETTINGS,
   getAudioEngineMetrics,
+  MASTER_CEILING_GAIN,
   mergeSettings,
   PROCESSING_CHAIN,
   renderMix,
@@ -19,11 +20,7 @@ import {
   parsePresetDocument,
   serializePresetDocument,
 } from "../app/presets.ts";
-import {
-  encodeMp3,
-  encodeWavPcm,
-  resampleAudioBuffer,
-} from "../app/export-codecs.ts";
+import { encodeMp3, encodeWavPcm } from "../app/export-codecs.ts";
 
 globalThis.OfflineAudioContext = NodeOfflineAudioContext;
 
@@ -196,7 +193,7 @@ test("detailed UI keeps the mature mobile operation shell and butterfly guidance
   assert.match(client, /24-bit PCM · 保留原始采样率/);
   assert.match(client, /className="export-profile social"/);
   assert.match(client, /自媒体宣发够用/);
-  assert.match(client, /192 kbps · 44\.1 kHz · 文件更小/);
+  assert.match(client, /192 kbps · 保留监听采样率 · 文件更小/);
   assert.match(
     client,
     /const MODULES[\s\S]*裁剪[\s\S]*循环[\s\S]*参数均衡器[\s\S]*长混响[\s\S]*短混响[\s\S]*导出混音/,
@@ -240,14 +237,41 @@ test("export profiles provide real 24-bit WAV and 192 kbps MP3 codecs", async ()
   assert.equal(wav.type, "audio/wav");
   assert.equal(wavBytes.getUint16(34, true), 24);
   assert.equal(wavBytes.getUint32(24, true), SAMPLE_RATE);
-  const delivery = await resampleAudioBuffer(source, 44_100),
+  const delivery = source,
     mp3 = await encodeMp3(delivery, 192),
     mp3Bytes = new Uint8Array(await mp3.arrayBuffer());
-  assert.equal(delivery.sampleRate, 44_100);
+  assert.equal(delivery.sampleRate, SAMPLE_RATE);
   assert.equal(mp3.type, "audio/mpeg");
   assert.ok(mp3Bytes.length > 100);
   assert.equal(mp3Bytes[0], 0xff);
   assert.equal(mp3Bytes[1] & 0xe0, 0xe0);
+});
+
+test("shared master output protects realtime and offline paths from clipping", async () => {
+  const loud = makeMonoBuffer(
+      0.25,
+      (time) => 2.5 * Math.sin(2 * Math.PI * 440 * time),
+    ),
+    settings = bypassSettings(),
+    rendered = await renderMix(loud, settings);
+  let peak = 0;
+  for (let channel = 0; channel < rendered.numberOfChannels; channel++)
+    for (const sample of rendered.getChannelData(channel))
+      peak = Math.max(peak, Math.abs(sample));
+  assert.ok(peak <= MASTER_CEILING_GAIN + 1e-5);
+  assert.ok(peak > MASTER_CEILING_GAIN - 0.02);
+});
+
+test("shared master output leaves safe monitoring levels unchanged", async () => {
+  const source = makeMonoBuffer(
+      0.25,
+      (time) => 0.1 * Math.sin(2 * Math.PI * 440 * time),
+    ),
+    rendered = await renderMix(source, bypassSettings()),
+    from = Math.round(0.02 * SAMPLE_RATE),
+    inputRms = rms(source.getChannelData(0), from, source.length),
+    outputRms = rms(rendered.getChannelData(0), from, source.length);
+  assert.ok(Math.abs(outputRms / inputRms - 1) < 0.001);
 });
 
 test("offline EQ audibly changes a tone at the selected peak frequency", async () => {
