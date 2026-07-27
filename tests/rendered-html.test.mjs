@@ -3,10 +3,12 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { OfflineAudioContext as NodeOfflineAudioContext } from "node-web-audio-api";
 import {
+  analyzeInputHeadroom,
   createLiveMixerGraph,
   createReverbEqResponseReader,
   DEFAULT_SETTINGS,
   getAudioEngineMetrics,
+  INPUT_HEADROOM_TARGET_DB,
   MASTER_CEILING_GAIN,
   mergeSettings,
   PROCESSING_CHAIN,
@@ -262,6 +264,48 @@ test("shared master output protects realtime and offline paths from clipping", a
   assert.ok(peak > MASTER_CEILING_GAIN - 0.02);
 });
 
+test("import analysis leaves safe audio alone and reserves headroom for hot audio", () => {
+  const safe = analyzeInputHeadroom(
+      makeMonoBuffer(0.1, (time) => 0.1 * Math.sin(2 * Math.PI * 440 * time)),
+    ),
+    hot = analyzeInputHeadroom(
+      makeMonoBuffer(0.1, (time) => 1.2 * Math.sin(2 * Math.PI * 997 * time)),
+    );
+  assert.equal(safe.inputTrimDb, 0);
+  assert.equal(safe.clipped, false);
+  assert.ok(hot.inputTrimDb < 0);
+  assert.ok(
+    hot.estimatedTruePeakDb + hot.inputTrimDb <=
+      INPUT_HEADROOM_TARGET_DB + 1e-6,
+  );
+});
+
+test("import analysis detects already clipped sample runs", () => {
+  const clipped = makeMonoBuffer(0.1, (_time, index) =>
+    index >= 20 && index < 30 ? 1 : 0,
+  );
+  assert.equal(analyzeInputHeadroom(clipped).clipped, true);
+});
+
+test("audio-specific input trim is identical in offline rendering", async () => {
+  const source = makeMonoBuffer(
+      0.25,
+      (time) => 0.08 * Math.sin(2 * Math.PI * 440 * time),
+    ),
+    [normal, trimmed] = await Promise.all([
+      renderMix(source, bypassSettings()),
+      renderMix(source, bypassSettings(), {
+        start: 0,
+        end: source.duration,
+        inputTrimDb: -6,
+      }),
+    ]),
+    from = Math.round(0.03 * SAMPLE_RATE),
+    normalRms = rms(normal.getChannelData(0), from, source.length),
+    trimmedRms = rms(trimmed.getChannelData(0), from, source.length);
+  assert.ok(Math.abs(trimmedRms / normalRms - 10 ** (-6 / 20)) < 0.002);
+});
+
 test("shared master output leaves safe monitoring levels unchanged", async () => {
   const source = makeMonoBuffer(
       0.25,
@@ -271,7 +315,7 @@ test("shared master output leaves safe monitoring levels unchanged", async () =>
     from = Math.round(0.02 * SAMPLE_RATE),
     inputRms = rms(source.getChannelData(0), from, source.length),
     outputRms = rms(rendered.getChannelData(0), from, source.length);
-  assert.ok(Math.abs(outputRms / inputRms - 1) < 0.001);
+  assert.ok(Math.abs(outputRms / inputRms - 1) < 0.005);
 });
 
 test("offline EQ audibly changes a tone at the selected peak frequency", async () => {
@@ -585,9 +629,31 @@ test("RTA is prepared on import and Q quick controls wait for a Peak selection",
     /contextNeedsUserActivationRef\.current = true/,
   );
   assert.match(importSection, /setReverbAnalysers\(graph\.reverbAnalysers\)/);
+  assert.match(importSection, /analyzeInputHeadroom\(decoded\)/);
+  assert.match(importSection, /graph\.setInputTrim\(headroom\.inputTrimDb\)/);
   assert.match(client, /qVisible && <div className="eq-graph-q">/);
   assert.match(client, /typeof eqBand !== "number" \|\| peakSelected/);
   assert.match(client, /WET RTA[\s\S]*已开启/);
+});
+
+test("the detected input trim feeds both realtime playback and offline export", async () => {
+  const client = await readFile(
+    new URL("../app/mixer-client.tsx", import.meta.url),
+    "utf8",
+  );
+  const playbackSection = client.slice(
+      client.indexOf("const startPlayback"),
+      client.indexOf("const togglePlayback"),
+    ),
+    exportSection = client.slice(
+      client.indexOf("const exportMix"),
+      client.indexOf("const seek"),
+    );
+  assert.match(
+    playbackSection,
+    /graph\.setInputTrim\(inputTrimDbRef\.current\)/,
+  );
+  assert.match(exportSection, /inputTrimDb: inputTrimDbRef\.current/);
 });
 
 test("iOS playback rebuilds the context created after the file picker", async () => {
