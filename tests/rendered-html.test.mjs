@@ -131,8 +131,8 @@ test("detailed UI keeps the mature mobile operation shell and butterfly guidance
   assert.match(client, /className="parameter-help-trigger"/);
   assert.match(css, /html\[data-tutor="on"\] \.parameter-help-trigger/);
   assert.doesNotMatch(client, /GUIDE_TRIAL_COUNT_KEY|showTutorPrompt/);
-  assert.match(client, /可以点击我进入喔/);
-  assert.match(client, /}, 3000\);/);
+  assert.match(client, /智能动态管理与 INPUT TRIM 旋钮/);
+  assert.match(client, /}, 900\);/);
   assert.match(client, /网页版建议导出预设，再次打开可能会消失喔/);
   assert.match(client, /是否保存现在这一整套预设？/);
   assert.match(client, /className="home-preset-delete"/);
@@ -304,6 +304,26 @@ test("audio-specific input trim is identical in offline rendering", async () => 
     normalRms = rms(normal.getChannelData(0), from, source.length),
     trimmedRms = rms(trimmed.getChannelData(0), from, source.length);
   assert.ok(Math.abs(trimmedRms / normalRms - 10 ** (-6 / 20)) < 0.002);
+});
+
+test("positive input trim uses the same dB law without rebuilding processing", async () => {
+  resetAudioEngineMetrics();
+  const source = makeMonoBuffer(
+      0.25,
+      (time) => 0.02 * Math.sin(2 * Math.PI * 440 * time),
+    ),
+    [normal, boosted] = await Promise.all([
+      renderMix(source, bypassSettings()),
+      renderMix(source, bypassSettings(), {
+        start: 0,
+        end: source.duration,
+        inputTrimDb: 6,
+      }),
+    ]),
+    from = Math.round(0.03 * SAMPLE_RATE),
+    normalRms = rms(normal.getChannelData(0), from, source.length),
+    boostedRms = rms(boosted.getChannelData(0), from, source.length);
+  assert.ok(Math.abs(boostedRms / normalRms - 10 ** (6 / 20)) < 0.004);
 });
 
 test("shared master output leaves safe monitoring levels unchanged", async () => {
@@ -654,6 +674,22 @@ test("the detected input trim feeds both realtime playback and offline export", 
     /graph\.setInputTrim\(inputTrimDbRef\.current\)/,
   );
   assert.match(exportSection, /inputTrimDb: inputTrimDbRef\.current/);
+  assert.match(client, /graphRef\.current\?\.setInputTrim\(next\)/);
+  assert.match(client, /<InputTrimKnob[\s\S]*onChange={updateInputTrim}/);
+  assert.match(client, /INPUT_TRIM_GUIDE_KEY[\s\S]*localStorage\.setItem\(INPUT_TRIM_GUIDE_KEY, "seen"\)/);
+  assert.match(client, /onExplain={explainInputTrim}/);
+  assert.match(client, /实时试听和导出使用同一个数值/);
+});
+
+test("the butterfly presents the dynamic-trim update greeting only once", async () => {
+  const client = await readFile(
+    new URL("../app/mixer-client.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(client, /UPDATE_GREETING_KEY = "one-voice-lite\.update-greeting\.dynamic-trim\.v1"/);
+  assert.match(client, /localStorage\.getItem\(UPDATE_GREETING_KEY\) === "seen"/);
+  assert.match(client, /智能动态管理与 INPUT TRIM 旋钮/);
+  assert.match(client, /localStorage\.setItem\(UPDATE_GREETING_KEY, "seen"\)/);
 });
 
 test("iOS playback rebuilds the context created after the file picker", async () => {
