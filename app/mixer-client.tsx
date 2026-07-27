@@ -2,6 +2,7 @@
 
 import {
   ChangeEvent,
+  CSSProperties,
   PointerEvent,
   useCallback,
   useEffect,
@@ -47,6 +48,8 @@ type ExportProfile = "lossless" | "social";
 const PRESET_KEY = "one-voice-lite.presets.v1";
 const THEME_KEY = "one-voice-lite.theme.v1";
 const GUIDE_TUTOR_MODE_KEY = "one-voice-lite.butterfly.tutor-mode.v1";
+const UPDATE_GREETING_KEY = "one-voice-lite.update-greeting.dynamic-trim.v1";
+const INPUT_TRIM_GUIDE_KEY = "one-voice-lite.guide.input-trim.v1";
 const PARAMETER_HELP_EVENT = "onevoice-lite:parameter-help";
 const BUTTERFLY_NOTICE_EVENT = "onevoice-lite:butterfly-notice";
 const PLAYHEAD_EVENT = "onevoice-lite:playhead";
@@ -192,6 +195,126 @@ function AdvancedRange({
         </button>
       </div>
     </div>
+  );
+}
+
+const INPUT_TRIM_MIN_DB = -18;
+const INPUT_TRIM_MAX_DB = 12;
+const INPUT_TRIM_STEP_DB = 0.5;
+
+function InputTrimKnob({
+  value,
+  recommended,
+  disabled,
+  onChange,
+  onFirstUse,
+  onExplain,
+}: {
+  value: number;
+  recommended: number;
+  disabled: boolean;
+  onChange: (value: number) => void;
+  onFirstUse: () => void;
+  onExplain: () => void;
+}) {
+  const dragRef = useRef<{ pointerId: number; y: number; value: number } | null>(
+    null,
+  );
+  const normalized =
+    (value - INPUT_TRIM_MIN_DB) / (INPUT_TRIM_MAX_DB - INPUT_TRIM_MIN_DB);
+  const angle = -135 + normalized * 270;
+  const commit = (next: number) =>
+    onChange(
+      Math.round(
+        clamp(next, INPUT_TRIM_MIN_DB, INPUT_TRIM_MAX_DB) /
+          INPUT_TRIM_STEP_DB,
+      ) * INPUT_TRIM_STEP_DB,
+    );
+  const pointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    event.preventDefault();
+    onFirstUse();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = { pointerId: event.pointerId, y: event.clientY, value };
+  };
+  const pointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    commit(drag.value + (drag.y - event.clientY) * 0.12);
+  };
+  const pointerEnd = (event: PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null;
+  };
+  const shown = `${value > 0 ? "+" : ""}${value.toFixed(1)} dB`;
+  return (
+    <section className={`input-trim-control ${value > 0 ? "boosted" : ""}`}>
+      <div className="input-trim-copy">
+        <div>
+          <strong>INPUT TRIM</strong>
+          <button
+            type="button"
+            className="input-trim-help"
+            onClick={onExplain}
+            aria-label="请小蝶介绍 INPUT TRIM 与动态管理"
+          >
+            ?
+          </button>
+        </div>
+        <span>输入音量 · 实时试听与导出同步</span>
+        {value > 0 && <small>正增益会提高进入动态处理前的电平</small>}
+      </div>
+      <div
+        className="input-trim-knob"
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label="输入音量 TRIM"
+        aria-valuemin={INPUT_TRIM_MIN_DB}
+        aria-valuemax={INPUT_TRIM_MAX_DB}
+        aria-valuenow={value}
+        aria-valuetext={shown}
+        aria-disabled={disabled}
+        onPointerDown={pointerDown}
+        onPointerMove={pointerMove}
+        onPointerUp={pointerEnd}
+        onPointerCancel={pointerEnd}
+        onDoubleClick={() => commit(recommended)}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowUp" || event.key === "ArrowRight") {
+            event.preventDefault();
+            onFirstUse();
+            commit(value + INPUT_TRIM_STEP_DB);
+          } else if (event.key === "ArrowDown" || event.key === "ArrowLeft") {
+            event.preventDefault();
+            onFirstUse();
+            commit(value - INPUT_TRIM_STEP_DB);
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            commit(INPUT_TRIM_MIN_DB);
+          } else if (event.key === "End") {
+            event.preventDefault();
+            commit(INPUT_TRIM_MAX_DB);
+          }
+        }}
+        style={
+          {
+            "--trim-angle": `${angle}deg`,
+            "--trim-progress": `${normalized * 75}%`,
+          } as CSSProperties
+        }
+      >
+        <i aria-hidden="true" />
+        <output>{shown}</output>
+      </div>
+      <div className="input-trim-actions">
+        <button type="button" disabled={disabled} onClick={() => { onFirstUse(); commit(value - INPUT_TRIM_STEP_DB); }} aria-label="输入音量降低 0.5 dB">−</button>
+        <input type="range" min={INPUT_TRIM_MIN_DB} max={INPUT_TRIM_MAX_DB} step={INPUT_TRIM_STEP_DB} value={value} disabled={disabled} onChange={(event) => { onFirstUse(); commit(Number(event.target.value)); }} aria-label="输入音量精确调节" />
+        <button type="button" disabled={disabled} onClick={() => { onFirstUse(); commit(value + INPUT_TRIM_STEP_DB); }} aria-label="输入音量提高 0.5 dB">+</button>
+        <button type="button" className="input-trim-reset" disabled={disabled || Math.abs(value - recommended) < 0.01} onClick={() => { onFirstUse(); commit(recommended); }}>
+          恢复自动建议 {recommended > 0 ? "+" : ""}{recommended.toFixed(1)} dB
+        </button>
+      </div>
+    </section>
   );
 }
 
@@ -1654,6 +1777,8 @@ export default function MixerClient() {
     [eqBand, setEqBand] = useState(0),
     [eqPeakSelected, setEqPeakSelected] = useState(false);
   const [trimEnabled, setTrimEnabled] = useState(true),
+    [inputTrimDb, setInputTrimDb] = useState(0),
+    [recommendedInputTrimDb, setRecommendedInputTrimDb] = useState(0),
     [trimStart, setTrimStart] = useState(0),
     [trimEnd, setTrimEnd] = useState(0),
     [loopStart, setLoopStart] = useState(0),
@@ -1689,6 +1814,22 @@ export default function MixerClient() {
       loopEnabled,
     });
   const duration = original?.duration || 0;
+  const updateInputTrim = useCallback((value: number) => {
+    const next = clamp(value, INPUT_TRIM_MIN_DB, INPUT_TRIM_MAX_DB);
+    inputTrimDbRef.current = next;
+    setInputTrimDb(next);
+    graphRef.current?.setInputTrim(next);
+  }, []);
+  const explainInputTrim = useCallback(() => {
+    requestButterflyNotice(
+      "INPUT TRIM 调整进入处理链前的音量，智能动态管理会继续整理过高峰值。先让输入保持安全，再让动态保护轻轻工作；实时试听和导出使用同一个数值。",
+    );
+  }, []);
+  const introduceInputTrimOnce = useCallback(() => {
+    if (localStorage.getItem(INPUT_TRIM_GUIDE_KEY) === "seen") return;
+    localStorage.setItem(INPUT_TRIM_GUIDE_KEY, "seen");
+    explainInputTrim();
+  }, [explainInputTrim]);
   const activePresetScope: PresetScope =
     module === "eq" || module === "longReverb" || module === "shortReverb"
       ? module
@@ -1767,10 +1908,14 @@ export default function MixerClient() {
   }, []);
   useEffect(() => {
     if (advancedOpen || homeInteracted) return;
+    if (localStorage.getItem(UPDATE_GREETING_KEY) === "seen") return;
     const timer = window.setTimeout(() => {
-      setHomeButterflyNotice("可以点击我进入喔");
+      setHomeButterflyNotice(
+        "你好呀，新版本已经加入智能动态管理与 INPUT TRIM 旋钮。现在可以先调整输入音量，再由小蝶陪你安全地完成后续处理。",
+      );
       setShowHomeButterflyHint(true);
-    }, 3000);
+      localStorage.setItem(UPDATE_GREETING_KEY, "seen");
+    }, 900);
     return () => window.clearTimeout(timer);
   }, [advancedOpen, homeInteracted]);
   useEffect(() => {
@@ -1994,6 +2139,8 @@ export default function MixerClient() {
       graph.apply(settingsRef.current);
       graph.setInputTrim(headroom.inputTrimDb);
       inputTrimDbRef.current = headroom.inputTrimDb;
+      setInputTrimDb(headroom.inputTrimDb);
+      setRecommendedInputTrimDb(headroom.inputTrimDb);
       setFile(next);
       setOriginal(decoded);
       originalRef.current = decoded;
@@ -2752,6 +2899,14 @@ export default function MixerClient() {
                   <div className="control-grid">
                     {module === "trim" ? (
                       <>
+                        <InputTrimKnob
+                          value={inputTrimDb}
+                          recommended={recommendedInputTrimDb}
+                          disabled={!original}
+                          onChange={updateInputTrim}
+                          onFirstUse={introduceInputTrimOnce}
+                          onExplain={explainInputTrim}
+                        />
                         <AdvancedRange
                           label="裁剪起点"
                           value={trimStart}

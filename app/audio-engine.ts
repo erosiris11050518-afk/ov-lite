@@ -532,7 +532,7 @@ export function createLiveMixerGraph(
     );
   };
   const setInputTrim = (db: number) =>
-    set(input.gain, dbToGain(clamp(db, -18, 0)));
+    set(input.gain, dbToGain(clamp(db, -18, 12)));
   const updateImpulse = (nodes: ReverbNodes, reverb: ReverbSettings) => {
     const key = impulseKey(context, reverb);
     if (reverb.type !== "off" && nodes.impulseKey !== key) {
