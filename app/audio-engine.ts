@@ -151,17 +151,105 @@ export const dbToGain = (db: number) => 10 ** (db / 20);
 
 export const MASTER_CEILING_DB = -1;
 export const MASTER_CEILING_GAIN = dbToGain(MASTER_CEILING_DB);
+export const INPUT_HEADROOM_TARGET_DB = -3;
 const MASTER_PROTECTION_MAKEUP_DB = -0.57;
+const MASTER_OVERSAMPLING_MARGIN_DB = 0.1;
+
+export type InputHeadroomAnalysis = {
+  samplePeak: number;
+  samplePeakDb: number;
+  estimatedTruePeak: number;
+  estimatedTruePeakDb: number;
+  inputTrimDb: number;
+  clipped: boolean;
+};
+
+const gainToDb = (gain: number) => 20 * Math.log10(Math.max(1e-8, gain));
+const cubicSample = (
+  p0: number,
+  p1: number,
+  p2: number,
+  p3: number,
+  position: number,
+) => {
+  const squared = position * position,
+    cubed = squared * position;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * position +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * squared +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * cubed)
+  );
+};
+
+export function analyzeInputHeadroom(
+  buffer: AudioBuffer,
+): InputHeadroomAnalysis {
+  let samplePeak = 0,
+    clipped = false;
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const data = buffer.getChannelData(channel);
+    let clippedRun = 0,
+      previousAbsolute = 0;
+    for (let index = 0; index < data.length; index++) {
+      const absolute = Math.abs(data[index]);
+      if (absolute > samplePeak) samplePeak = absolute;
+      clippedRun =
+        absolute >= 0.999 && Math.abs(absolute - previousAbsolute) <= 0.00005
+          ? clippedRun + 1
+          : absolute >= 0.999
+            ? 1
+            : 0;
+      if (clippedRun >= 4) clipped = true;
+      previousAbsolute = absolute;
+    }
+  }
+
+  let estimatedTruePeak = samplePeak;
+  if (samplePeak > dbToGain(-4)) {
+    for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+      const data = buffer.getChannelData(channel),
+        last = data.length - 1;
+      for (let index = 0; index < last; index++) {
+        const p0 = data[Math.max(0, index - 1)],
+          p1 = data[index],
+          p2 = data[index + 1],
+          p3 = data[Math.min(last, index + 2)];
+        estimatedTruePeak = Math.max(
+          estimatedTruePeak,
+          Math.abs(cubicSample(p0, p1, p2, p3, 0.25)),
+          Math.abs(cubicSample(p0, p1, p2, p3, 0.5)),
+          Math.abs(cubicSample(p0, p1, p2, p3, 0.75)),
+        );
+      }
+    }
+  }
+  const samplePeakDb = gainToDb(samplePeak),
+    estimatedTruePeakDb = gainToDb(estimatedTruePeak),
+    inputTrimDb = clamp(
+      Math.min(0, INPUT_HEADROOM_TARGET_DB - estimatedTruePeakDb),
+      -18,
+      0,
+    );
+  return {
+    samplePeak,
+    samplePeakDb,
+    estimatedTruePeak,
+    estimatedTruePeakDb,
+    inputTrimDb,
+    clipped,
+  };
+}
 
 const createMasterCeilingCurve = () => {
   const curve = new Float32Array(65_537);
+  const ceiling = dbToGain(
+    MASTER_CEILING_DB - MASTER_OVERSAMPLING_MARGIN_DB,
+  );
   for (let index = 0; index < curve.length; index++) {
     const sample = (index / (curve.length - 1)) * 2 - 1;
-    curve[index] = clamp(
-      sample,
-      -MASTER_CEILING_GAIN,
-      MASTER_CEILING_GAIN,
-    );
+    curve[index] = clamp(sample, -ceiling, ceiling);
   }
   return curve;
 };
@@ -284,6 +372,7 @@ export type LiveMixerGraph = {
     long: AnalyserNode;
     short: AnalyserNode;
   };
+  setInputTrim: (db: number) => void;
   apply: (settings: MixerSettings) => void;
   refreshImpulse: (bus: "long" | "short", reverb: ReverbSettings) => void;
   disconnect: () => void;
@@ -383,7 +472,7 @@ export function createLiveMixerGraph(
   masterProtection.release.value = 0.08;
   masterMakeup.gain.value = dbToGain(MASTER_PROTECTION_MAKEUP_DB);
   masterCeiling.curve = MASTER_CEILING_CURVE;
-  masterCeiling.oversample = "none";
+  masterCeiling.oversample = "4x";
   analyser.fftSize = 4096;
   analyser.smoothingTimeConstant = 0.76;
   analyser.minDecibels = -120;
@@ -442,6 +531,8 @@ export function createLiveMixerGraph(
       enabled && reverb.highShelfOn ? reverb.highShelfDb : 0,
     );
   };
+  const setInputTrim = (db: number) =>
+    set(input.gain, dbToGain(clamp(db, -18, 0)));
   const updateImpulse = (nodes: ReverbNodes, reverb: ReverbSettings) => {
     const key = impulseKey(context, reverb);
     if (reverb.type !== "off" && nodes.impulseKey !== key) {
@@ -490,6 +581,7 @@ export function createLiveMixerGraph(
     output,
     analyser,
     reverbAnalysers: { long: long.analyser, short: short.analyser },
+    setInputTrim,
     apply,
     refreshImpulse,
     disconnect: () => {
@@ -545,7 +637,7 @@ export function sliceBuffer(
 export async function renderMix(
   input: AudioBuffer,
   settings: MixerSettings,
-  range?: { start: number; end: number },
+  range?: { start: number; end: number; inputTrimDb?: number },
 ) {
   audioEngineMetrics.offlineRenders++;
   const reverbTail = (reverb: ReverbSettings) =>
@@ -574,7 +666,13 @@ export async function renderMix(
   );
   const source = context.createBufferSource();
   source.buffer = input;
-  connectMixerGraph(context, source, context.destination, settings);
+  const graph = connectMixerGraph(
+    context,
+    source,
+    context.destination,
+    settings,
+  );
+  graph.setInputTrim(range?.inputTrimDb ?? 0);
   source.start(0, start, duration);
   return context.startRendering();
 }

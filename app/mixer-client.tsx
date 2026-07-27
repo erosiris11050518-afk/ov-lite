@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import {
+  analyzeInputHeadroom,
   clamp,
   createEqResponseReader,
   createLiveMixerGraph,
@@ -1677,6 +1678,7 @@ export default function MixerClient() {
       shortReverb: Exclude<ReverbType, "off">;
     }>({ longReverb: "hall", shortReverb: "plate" });
   const originalRef = useRef<AudioBuffer | null>(null),
+    inputTrimDbRef = useRef(0),
     settingsRef = useRef(settings),
     transportRef = useRef({
       trimEnabled,
@@ -1843,6 +1845,7 @@ export default function MixerClient() {
       setAnalyser(graph.analyser);
       setReverbAnalysers(graph.reverbAnalysers);
       graph.apply(settingsRef.current);
+      graph.setInputTrim(inputTrimDbRef.current);
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(graph.input);
@@ -1981,6 +1984,7 @@ export default function MixerClient() {
         contextRef.current || createBrowserAudioContext();
       contextRef.current = context;
       const decoded = await context.decodeAudioData(await next.arrayBuffer());
+      const headroom = analyzeInputHeadroom(decoded);
       const graph =
         graphRef.current ||
         createLiveMixerGraph(context, context.destination, settingsRef.current);
@@ -1988,6 +1992,8 @@ export default function MixerClient() {
       setAnalyser(graph.analyser);
       setReverbAnalysers(graph.reverbAnalysers);
       graph.apply(settingsRef.current);
+      graph.setInputTrim(headroom.inputTrimDb);
+      inputTrimDbRef.current = headroom.inputTrimDb;
       setFile(next);
       setOriginal(decoded);
       originalRef.current = decoded;
@@ -1999,7 +2005,13 @@ export default function MixerClient() {
       setPlayhead(0);
       playheadRef.current = 0;
       contextNeedsUserActivationRef.current = true;
-      setToast("音频已载入");
+      setToast(
+        headroom.clipped
+          ? `原音频已有削波，已自动预留 ${Math.abs(headroom.inputTrimDb).toFixed(1)} dB`
+          : headroom.inputTrimDb < -0.05
+            ? `原音频电平偏高，已自动预留 ${Math.abs(headroom.inputTrimDb).toFixed(1)} dB`
+            : "音频已载入",
+      );
     } catch {
       setToast("音频无法解析，请转换为 WAV");
     }
@@ -2161,6 +2173,7 @@ export default function MixerClient() {
       const rendered = await renderMix(original, settings, {
         start: trimEnabled ? trimStart : 0,
         end: trimEnabled ? trimEnd : original.duration,
+        inputTrimDb: inputTrimDbRef.current,
       });
       const baseName = `${file?.name.replace(/\.[^.]+$/, "") || "人声"}-ONE-VOICE-LITE`;
       if (profile === "social") {
